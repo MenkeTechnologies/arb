@@ -1347,8 +1347,18 @@ pub fn run(
             // Wipe the region before the first frame. A fixed viewport starts
             // out believing the screen is already blank, so it emits nothing for
             // the cells it draws blank — leaving whatever the shell left there
-            // showing through the picker.
-            t.clear()?;
+            // showing through the picker. Row by row through the backend, i.e.
+            // to /dev/tty: ratatui's `Terminal::clear` first saves the cursor
+            // with crossterm's `position()`, whose ESC[6n goes to STDOUT (see
+            // `tty_cursor_row`) — down the pipe to the consumer, which then
+            // read it as a selected line.
+            for y in area.top()..area.bottom() {
+                execute!(
+                    t.backend_mut(),
+                    MoveTo(0, y),
+                    TermClear(ClearType::UntilNewLine)
+                )?;
+            }
             t
         }
         None => {
