@@ -747,11 +747,6 @@ fn canonical_num_literal(text: &str) -> Option<String> {
     let digits = if digits.is_empty() { "0" } else { digits };
     let n = digits.len() as i64;
     let sign = if neg { "-" } else { "" };
-    // decNumber renders a zero coefficient with a zero exponent as plain `0`,
-    // which is what makes `0e0` print as `0`.
-    if digits == "0" && exp >= 0 {
-        return Some(format!("{sign}0"));
-    }
     let adjusted = exp + n - 1;
     if exp <= 0 && adjusted >= -6 {
         return Some(if exp == 0 {
@@ -1374,10 +1369,10 @@ pub(crate) enum Filter {
     /// which case a false condition yields the INPUT unchanged (jq 1.7+).
     If(Vec<(Filter, Filter)>, Option<Box<Filter>>),
     Try(Box<Filter>, Option<Box<Filter>>),
-    Reduce(Box<Filter>, Pattern, Box<Filter>, Box<Filter>),
+    Reduce(Box<Filter>, Vec<Pattern>, Box<Filter>, Box<Filter>),
     Foreach(
         Box<Filter>,
-        Pattern,
+        Vec<Pattern>,
         Box<Filter>,
         Box<Filter>,
         Option<Box<Filter>>,
@@ -1535,8 +1530,8 @@ impl Parser {
                         // `. as $a` at the top of the body, evaluated once.
                         let v: Rc<str> = Rc::from(v.as_str());
                         self.i += 1;
-                        params.push(v.clone());
-                        value_params.push(v);
+                        value_params.push((params.len(), v.clone()));
+                        params.push(v);
                     }
                     _ => params.push(self.ident()?),
                 }
@@ -1550,9 +1545,16 @@ impl Parser {
         self.want_op(":")?;
         let mut body = self.pipe()?;
         self.want_op(";")?;
-        for v in value_params.into_iter().rev() {
+        for (i, v) in value_params.into_iter().rev() {
+            // A later parameter of the same name owns the name in the body, so
+            // this one's closure is kept under a spelling no program can write
+            // and only its `$v` binding reads it: `def f($a; a): $a, a; f(1; 2)`
+            // is `1, 2`.
+            if params[i + 1..].contains(&v) {
+                params[i] = Rc::from(format!("{v}#{i}"));
+            }
             body = Filter::Bind(
-                Box::new(Filter::Call(v.clone(), vec![])),
+                Box::new(Filter::Call(params[i].clone(), vec![])),
                 vec![Pattern::Var(v)],
                 Box::new(body),
             );
@@ -1562,6 +1564,15 @@ impl Parser {
             params,
             body: Rc::new(body),
         })
+    }
+
+    /// `Patterns`: one destructuring pattern, or several joined by `?//`.
+    fn patterns(&mut self) -> Result<Vec<Pattern>, String> {
+        let mut pats = vec![self.pattern()?];
+        while self.eat_op("?//") {
+            pats.push(self.pattern()?);
+        }
+        Ok(pats)
     }
 
     fn pattern(&mut self) -> Result<Pattern, String> {
@@ -1667,10 +1678,7 @@ impl Parser {
             return Ok(src);
         }
         self.i += 1;
-        let mut pats = vec![self.pattern()?];
-        while self.eat_op("?//") {
-            pats.push(self.pattern()?);
-        }
+        let pats = self.patterns()?;
         // yq's POSTFIX REDUCE: `.[] as $item ireduce (0; . + $item)`, where
         // jq writes `reduce .[] as $item (0; . + $item)`. Same three parts in
         // a different order, and `as … ireduce` is not valid jq either — jq
@@ -1684,7 +1692,7 @@ impl Parser {
             self.want_op(")")?;
             return Ok(Filter::Reduce(
                 Box::new(src),
-                pats.remove(0),
+                pats,
                 Box::new(init),
                 Box::new(update),
             ));
@@ -2050,7 +2058,7 @@ impl Parser {
                 // `"reduce" Expr "as" Patterns …`: the source runs up to `as`.
                 let src = self.alt()?;
                 self.want_kw("as")?;
-                let pat = self.pattern()?;
+                let pats = self.patterns()?;
                 self.want_op("(")?;
                 let init = self.pipe()?;
                 self.want_op(";")?;
@@ -2064,14 +2072,14 @@ impl Parser {
                 if is_reduce {
                     Ok(Filter::Reduce(
                         Box::new(src),
-                        pat,
+                        pats,
                         Box::new(init),
                         Box::new(update),
                     ))
                 } else {
                     Ok(Filter::Foreach(
                         Box::new(src),
-                        pat,
+                        pats,
                         Box::new(init),
                         Box::new(update),
                         extract,
@@ -2615,7 +2623,7 @@ fn eval(it: &Interp, f: &Filter, input: &JqVal, env: &Env, out: Sink) -> R<()> {
                 },
             }
         }
-        Filter::Reduce(src, pat, init, update) => {
+        Filter::Reduce(src, pats, init, update) => {
             // jq 1.8's `reduce` moves `.` into its loop (`DUPN`), leaving `null`
             // behind, so a SECOND pass — a later output of `init`, or the next
             // alternative of a `?//` in it — runs its source over `null`:
@@ -2627,46 +2635,36 @@ fn eval(it: &Interp, f: &Filter, input: &JqVal, env: &Env, out: Sink) -> R<()> {
                 pass += 1;
                 let mut acc = init_v;
                 eval(it, src, dot, env, &mut |item| {
-                    bind_pattern(it, pat, &item, env, None, &mut |benv, _| {
-                        let mut last = None;
-                        eval(it, update, &acc, &benv, &mut |v| {
-                            last = Some(v);
+                    bind_alternatives(it, pats, &item, env, None, &mut |benv, _| {
+                        // `LOADVN` moves the state out and leaves `null`, so an
+                        // update that yields nothing, or raises into the next
+                        // `?//` alternative, collapses it (`reduce 1 as $x (0;
+                        // empty)` is `null`); each output is stored as it comes.
+                        let state = std::mem::replace(&mut acc, JqVal::Null);
+                        eval(it, update, &state, &benv, &mut |v| {
+                            acc = v;
                             Ok(())
-                        })?;
-                        // An update that yields nothing collapses the accumulator to
-                        // null, which is what jq 1.7+ does (`reduce (1) as $x (0;
-                        // empty)` is `null`).
-                        acc = last.unwrap_or(JqVal::Null);
-                        Ok(())
+                        })
                     })
                 })?;
                 out(acc.clone())
             })
         }
-        Filter::Foreach(src, pat, init, update, extract) => {
+        Filter::Foreach(src, pats, init, update, extract) => {
             eval(it, init, input, env, &mut |init_v| {
                 let mut acc = init_v;
                 eval(it, src, input, env, &mut |item| {
-                    bind_pattern(it, pat, &item, env, None, &mut |benv, _| {
-                        let mut states = Vec::new();
-                        eval(it, update, &acc, &benv, &mut |v| {
-                            states.push(v);
-                            Ok(())
-                        })?;
-                        // As in `reduce`, an update that yields nothing leaves `null`
-                        // behind as the state (jq 1.8: `[foreach (1,2,3) as $x (0;
-                        // if $x == 2 then empty else . + $x end)]` is `[1,3]`).
-                        if states.is_empty() {
-                            acc = JqVal::Null;
-                        }
-                        for st in states {
+                    bind_alternatives(it, pats, &item, env, None, &mut |benv, _| {
+                        // The state moves out as in `reduce`; each output of the
+                        // update is extracted before the next one is computed.
+                        let state = std::mem::replace(&mut acc, JqVal::Null);
+                        eval(it, update, &state, &benv, &mut |st| {
                             acc = st.clone();
                             match extract {
-                                Some(e) => eval(it, e, &st, &benv, out)?,
-                                None => out(st)?,
+                                Some(e) => eval(it, e, &st, &benv, out),
+                                None => out(st),
                             }
-                        }
-                        Ok(())
+                        })
                     })
                 })
             })
@@ -3556,6 +3554,54 @@ fn build_object(
 /// matcher's index steps left behind.
 type Matched<'a> = &'a mut dyn FnMut(Env, Option<Tracked>) -> R<()>;
 
+/// The environments a matcher runs in: what its key expressions see, and what
+/// it has bound for the body so far.
+///
+/// jq compiles a LONE pattern by binding the body against each `STOREV` in the
+/// order the matcher executes them, and a reference already bound is not bound
+/// again: of two patterns naming `$a` the FIRST stored wins (an array's LAST
+/// element, since those run from the end), and a key expression never sees the
+/// pattern's own variables. Under `?//` every name is one variable declared
+/// ahead of all the matchers, so a key sees it and the last store wins.
+#[derive(Clone)]
+struct MatchEnv {
+    keys: Env,
+    body: Env,
+    shared: bool,
+}
+
+impl MatchEnv {
+    fn store(&self, name: &Rc<str>, val: &JqVal) -> MatchEnv {
+        let stored = |m: &MatchEnv| {
+            let outer = m.keys.vars.as_ref();
+            let mut cur = m.body.vars.as_ref();
+            while let Some(n) = cur.filter(|n| !outer.is_some_and(|o| Rc::ptr_eq(n, o))) {
+                if n.name == *name {
+                    return true;
+                }
+                cur = n.next.as_ref();
+            }
+            false
+        };
+        if !self.shared && stored(self) {
+            return self.clone();
+        }
+        let body = self.body.bind(name.clone(), val.clone());
+        MatchEnv {
+            keys: if self.shared {
+                body.clone()
+            } else {
+                self.keys.clone()
+            },
+            body,
+            shared: self.shared,
+        }
+    }
+}
+
+/// [`Matched`] inside the matcher.
+type Step<'a> = &'a mut dyn FnMut(MatchEnv, Option<Tracked>) -> R<()>;
+
 /// One INDEX of a destructuring matcher. Inside a path expression it is a
 /// tracked step like any other: the value being indexed must still be the one
 /// at the path (jq's `INDEX`, src/execute.c), and the element becomes it —
@@ -3580,12 +3626,12 @@ fn bind_pattern(
     it: &Interp,
     pat: &Pattern,
     v: &JqVal,
-    env: &Env,
+    env: &MatchEnv,
     tr: Option<Tracked>,
-    k: Matched,
+    k: Step,
 ) -> R<()> {
     match pat {
-        Pattern::Var(name) => k(env.bind(name.clone(), v.clone()), tr),
+        Pattern::Var(name) => k(env.store(name, v), tr),
         Pattern::Arr(subs) => bind_arr(it, subs, subs.len(), v, env.clone(), tr, k),
         Pattern::Obj(subs) => bind_obj(it, subs, 0, v, env.clone(), tr, k),
     }
@@ -3600,9 +3646,9 @@ fn bind_arr(
     subs: &[Pattern],
     n: usize,
     v: &JqVal,
-    env: Env,
+    env: MatchEnv,
     tr: Option<Tracked>,
-    k: Matched,
+    k: Step,
 ) -> R<()> {
     let Some(i) = n.checked_sub(1) else {
         return k(env, tr);
@@ -3622,18 +3668,18 @@ fn bind_obj(
     subs: &[ObjPatEntry],
     i: usize,
     v: &JqVal,
-    env: Env,
+    env: MatchEnv,
     tr: Option<Tracked>,
-    k: Matched,
+    k: Step,
 ) -> R<()> {
     let Some((kf, sub, shorthand)) = subs.get(i) else {
         return k(env, tr);
     };
-    eval(it, kf, v, &env, &mut |key| {
+    eval(it, kf, v, &env.keys, &mut |key| {
         let (field, after) = pattern_index(v, &key, &tr)?;
         let base = match shorthand {
             // `{$a}` binds `$a` to `.a` AND may still carry a sub-pattern.
-            Some(name) => env.bind(name.clone(), field.clone()),
+            Some(name) => env.store(name, &field),
             None => env.clone(),
         };
         match sub {
@@ -3659,6 +3705,14 @@ fn bind_alternatives(
     tr: Option<&Tracked>,
     body: Matched,
 ) -> R<()> {
+    if let [only] = pats {
+        let base = MatchEnv {
+            keys: env.clone(),
+            body: env.clone(),
+            shared: false,
+        };
+        return bind_pattern(it, only, v, &base, tr.cloned(), &mut |m, t| body(m.body, t));
+    }
     let mut all_names = Vec::new();
     for p in pats {
         collect_pattern_vars(p, &mut all_names);
@@ -3668,13 +3722,18 @@ fn bind_alternatives(
         let base = all_names
             .iter()
             .fold(env.clone(), |e, n| e.bind(n.clone(), JqVal::Null));
+        let base = MatchEnv {
+            keys: base.clone(),
+            body: base,
+            shared: true,
+        };
         // The BODY sees the original `.`, not the bound value: `jq -n '1 as $x
         // | .'` is `null`. Only the pattern reads `v`.
         // jq's DESTRUCTURE_ALT handler takes ANY error raised after the fork
         // point — the body's, but also everything DOWNSTREAM of it, and a
         // `break` (an error under the hood) — and moves on to the next
         // alternative. `first(. as [$a] ?// $a | $a)` therefore yields twice.
-        match bind_pattern(it, p, v, &base, tr.cloned(), body) {
+        match bind_pattern(it, p, v, &base, tr.cloned(), &mut |m, t| body(m.body, t)) {
             Ok(()) => return Ok(()),
             Err(e @ (JqErr::Err(_) | JqErr::Break(_))) if !last => drop(e),
             Err(e) => return Err(e),
@@ -3897,7 +3956,7 @@ fn eval_paths(
         // from there and the update tracked from the item's state — but every
         // iteration BACKTRACKS, so the result travels with the state the init
         // left.
-        Filter::Reduce(src, pat, init, update) => {
+        Filter::Reduce(src, pats, init, update) => {
             // The first pass takes `.`; later ones see `null` (see the value form).
             let mut pass = 0usize;
             eval_paths(it, init, input, pre, val, env, &mut |ti, init_v| {
@@ -3909,15 +3968,13 @@ fn eval_paths(
                 pass += 1;
                 let mut acc = init_v;
                 eval_paths(it, src, dot, &ti, at, env, &mut |ts, item| {
-                    bind_pattern(it, pat, &item, env, Some(ts.clone()), &mut |benv, tp| {
+                    bind_alternatives(it, pats, &item, env, Some(&ts), &mut |benv, tp| {
                         let tp = tp.unwrap_or_else(|| ts.clone());
-                        let mut last = None;
-                        eval_paths(it, update, &acc, &tp, &acc, &benv, &mut |_, v| {
-                            last = Some(v);
+                        let state = std::mem::replace(&mut acc, JqVal::Null);
+                        eval_paths(it, update, &state, &tp, &state, &benv, &mut |_, v| {
+                            acc = v;
                             Ok(())
-                        })?;
-                        acc = last.unwrap_or(JqVal::Null);
-                        Ok(())
+                        })
                     })
                 })?;
                 out(ti, acc.clone())
@@ -3925,28 +3982,20 @@ fn eval_paths(
         }
         // `gen_foreach`: as `reduce`, except each update output is extracted
         // from the state the source item and the update left.
-        Filter::Foreach(src, pat, init, update, extract) => {
+        Filter::Foreach(src, pats, init, update, extract) => {
             eval_paths(it, init, input, pre, val, env, &mut |ti, init_v| {
                 let mut acc = init_v;
                 eval_paths(it, src, input, &ti, val, env, &mut |ts, item| {
-                    bind_pattern(it, pat, &item, env, Some(ts.clone()), &mut |benv, tp| {
+                    bind_alternatives(it, pats, &item, env, Some(&ts), &mut |benv, tp| {
                         let tp = tp.unwrap_or_else(|| ts.clone());
-                        let mut states = Vec::new();
-                        eval_paths(it, update, &acc, &tp, &acc, &benv, &mut |tu, v| {
-                            states.push((tu, v));
-                            Ok(())
-                        })?;
-                        if states.is_empty() {
-                            acc = JqVal::Null;
-                        }
-                        for (tu, st) in states {
+                        let state = std::mem::replace(&mut acc, JqVal::Null);
+                        eval_paths(it, update, &state, &tp, &state, &benv, &mut |tu, st| {
                             acc = st.clone();
                             match extract {
-                                Some(e) => eval_paths(it, e, &st, &tu, &st, &benv, out)?,
-                                None => out(tu, st)?,
+                                Some(e) => eval_paths(it, e, &st, &tu, &st, &benv, out),
+                                None => out(tu, st),
                             }
-                        }
-                        Ok(())
+                        })
                     })
                 })
             })
@@ -5852,9 +5901,13 @@ fn builtin(
         ("halt", 0) => Err(JqErr::Halt(0, None)),
         ("halt_error", 0) => Err(JqErr::Halt(5, Some(input.clone()))),
         ("halt_error", 1) => {
-            let code = one(it, &args[0], input, env)?
-                .as_f64()
-                .ok_or_else(|| JqErr::msg("halt_error/1: number required"))?;
+            let code = one(it, &args[0], input, env)?.as_f64().ok_or_else(|| {
+                JqErr::msg(format!(
+                    "{}{} halt_error/1: number required",
+                    input.bare().type_name(),
+                    paren_of(input)
+                ))
+            })?;
             Err(JqErr::Halt(code as i32, Some(input.clone())))
         }
         // Every stream arb reads is its standard input, which jq names `<stdin>`
@@ -7934,16 +7987,16 @@ fn check_names(
                 None => Ok(()),
             }
         }
-        Filter::Reduce(src, pat, init, upd) => {
+        Filter::Reduce(src, pats, init, upd) => {
             check_names(src, funcs, vars)?;
             check_names(init, funcs, vars)?;
-            let inner = with_pattern_vars(vars, std::slice::from_ref(pat));
+            let inner = check_patterns(pats, funcs, vars)?;
             check_names(upd, funcs, &inner)
         }
-        Filter::Foreach(src, pat, init, upd, ext) => {
+        Filter::Foreach(src, pats, init, upd, ext) => {
             check_names(src, funcs, vars)?;
             check_names(init, funcs, vars)?;
-            let inner = with_pattern_vars(vars, std::slice::from_ref(pat));
+            let inner = check_patterns(pats, funcs, vars)?;
             check_names(upd, funcs, &inner)?;
             match ext {
                 Some(e) => check_names(e, funcs, &inner),
@@ -7952,7 +8005,7 @@ fn check_names(
         }
         Filter::Bind(src, pats, body) => {
             check_names(src, funcs, vars)?;
-            let inner = with_pattern_vars(vars, pats);
+            let inner = check_patterns(pats, funcs, vars)?;
             check_names(body, funcs, &inner)
         }
         Filter::Label(name, body) => {
@@ -8010,17 +8063,38 @@ fn check_names(
     }
 }
 
-fn with_pattern_vars(
-    vars: &std::collections::HashSet<String>,
+/// Check the key expressions of a pattern list and return the variables its
+/// body sees. A key sees the pattern's own variables only under `?//`, as
+/// [`bind_alternatives`] describes.
+fn check_patterns(
     pats: &[Pattern],
-) -> std::collections::HashSet<String> {
+    funcs: &std::collections::HashSet<String>,
+    vars: &std::collections::HashSet<String>,
+) -> Result<std::collections::HashSet<String>, String> {
+    fn check_keys(
+        p: &Pattern,
+        funcs: &std::collections::HashSet<String>,
+        vars: &std::collections::HashSet<String>,
+    ) -> Result<(), String> {
+        match p {
+            Pattern::Var(_) => Ok(()),
+            Pattern::Arr(subs) => subs.iter().try_for_each(|s| check_keys(s, funcs, vars)),
+            Pattern::Obj(subs) => subs.iter().try_for_each(|(key, sub, _)| {
+                check_names(key, funcs, vars)?;
+                sub.iter().try_for_each(|s| check_keys(s, funcs, vars))
+            }),
+        }
+    }
     let mut out = vars.clone();
     let mut names = Vec::new();
     for p in pats {
         collect_pattern_vars(p, &mut names);
     }
     out.extend(names.into_iter().map(|n| n.to_string()));
-    out
+    let keys_see = if pats.len() == 1 { vars } else { &out };
+    pats.iter()
+        .try_for_each(|p| check_keys(p, funcs, keys_see))?;
+    Ok(out)
 }
 
 /// Visit every sub-filter of `f` exactly once. Used by the whole-program

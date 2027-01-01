@@ -1731,3 +1731,59 @@ fn attribute_step_still_selects_over_markup() {
         }
     }
 }
+
+/// jq allocates one variable per NAME in a pattern: the first store executed
+/// binds it, and array elements are stored last to first.
+#[test]
+fn a_repeated_pattern_variable_binds_as_jq_binds_it() {
+    run_pinned(&[
+        (". as [$a,$a,$b] | [$a,$b]", &["[1,2,3]"], Some(&["[2,3]"])),
+        (". as {a:$x,b:$x} | $x", &[r#"{"a":1,"b":2}"#], Some(&["1"])),
+        (
+            ". as {$a:{$a}} | $a",
+            &[r#"{"a":{"a":7}}"#],
+            Some(&[r#"{"a":7}"#]),
+        ),
+        (". as {$a,($a):$b} | [$a,$b]", &[r#"{"a":"b","b":1}"#], None),
+    ]);
+}
+
+#[test]
+fn a_repeated_parameter_name_keeps_both_parameters() {
+    run_pinned(&[
+        ("def f($a;a): $a, a; f(1;2)", &["null"], Some(&["1", "2"])),
+        (
+            "def f($a;$b;a): [$a,$b,a]; f(1;3;5)",
+            &["null"],
+            Some(&["[1,3,5]"]),
+        ),
+    ]);
+}
+
+#[test]
+fn reduce_and_foreach_take_alternative_patterns() {
+    run_pinned(&[
+        (
+            "reduce .[] as [$a] ?// $a (0; . + $a)",
+            &["[[1],2,[3]]"],
+            Some(&["6"]),
+        ),
+        (
+            "[foreach .[] as [$a] ?// $a (0; . + $a)]",
+            &["[[1],2,[3]]"],
+            Some(&["[1,3,6]"]),
+        ),
+    ]);
+}
+
+#[test]
+fn a_zero_literal_keeps_its_exponent() {
+    run_pinned(&[
+        (".", &["0e10"], Some(&["0E+10"])),
+        (
+            ".",
+            &[r#"{"m":0.0e3,"k":-0e5}"#],
+            Some(&[r#"{"m":0E+2,"k":-0E+5}"#]),
+        ),
+    ]);
+}
