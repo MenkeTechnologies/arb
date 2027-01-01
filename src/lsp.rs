@@ -420,7 +420,7 @@ const CORPUS: &[(&str, &str, &str, &str)] = &[
     ("in", "Input", "Begin the pipeline, reading the raw stdin stream line by line.", "source .log { in }"),
     ("in.json", "Input", "Begin the pipeline reading stdin as JSON documents: a pretty-printed document spanning lines is one item, several values on a line are one each; a non-JSON line stays a text line.", "source .s { in.json; field status; tally }"),
     ("in.html", "Input", "Begin the pipeline reading stdin as HTML (marker, same as in; use with sel/find).", "source .s { in.html; find a; attr href }"),
-    ("in.xml", "Input", "Begin the pipeline reading stdin as XML (marker, same as in).", "source .s { in.xml; find item; text }"),
+    ("in.xml", "Input", "Begin the pipeline reading stdin as XML: names keep their case, namespaces apply, and a malformed document is refused.", "source .s { in.xml; find item; text }"),
     ("in.logfmt", "Input", "Begin the pipeline reading stdin as logfmt (marker, same as in).", "source .s { in.logfmt; field level; tally }"),
     ("in.csv", "Input", "Begin the pipeline treating stdin as CSV: the header row keys each data row into a JSON object (field NAME works).", "source .rows { in.csv; field name; tally }"),
     ("in.tsv", "Input", "Begin the pipeline treating stdin as TSV: a tab-separated header keys each data row into a JSON object (field NAME works).", "source .rows { in.tsv; field name; tally }"),

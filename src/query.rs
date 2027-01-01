@@ -300,6 +300,8 @@ pub enum QueryOp {
     /// line that is no part of a document stays the line it was. See
     /// [`crate::jsondocs`].
     JsonDocs,
+    /// `in.xml`: the markup verbs after it read XML, not HTML.
+    XmlIn,
     /// Treat the stream as CSV: the first line is the header; each data row
     /// becomes a JSON object keyed by the header, so `field NAME` works.
     Csv,
@@ -544,6 +546,8 @@ pub fn eval_reporting(
     // is merely a lost comment) instead of answering from a stale one (which
     // would be a wrong answer).
     let mut nodes: Option<Vec<crate::jqlang::JqVal>> = None;
+    // Which language the markup verbs read the stream in.
+    let mut markup = Markup::Html;
     for op in ops {
         if !matches!(
             op,
@@ -551,7 +555,12 @@ pub fn eval_reporting(
         ) {
             nodes = None;
         }
+        let dialect = markup;
+        if markup == Markup::XmlDocument {
+            markup = Markup::XmlFragments;
+        }
         match op {
+            QueryOp::XmlIn => markup = Markup::XmlDocument,
             QueryOp::Emit(fmt, indent) => {
                 let docs = match nodes.clone() {
                     Some(d) => d,
@@ -966,7 +975,10 @@ pub fn eval_reporting(
                     .unwrap_or_default();
             }
             QueryOp::Sel { css, attr } => {
-                let doc = Html::parse_document(&cur.join("\n"));
+                let doc = match dialect.document(&cur) {
+                    Ok(d) => d,
+                    Err(e) => return QueryResult::Error(e),
+                };
                 cur = match Selector::parse(css) {
                     Ok(sel) => doc
                         .select(&sel)
@@ -992,7 +1004,7 @@ pub fn eval_reporting(
                 // per line, so it composes with the step that produced those
                 // lines; anything else is one question about the DOCUMENT and is
                 // answered once. See `crate::xpath`'s module docs.
-                match xp.run(&cur) {
+                match xp.run(&cur, dialect) {
                     Ok(lines) => cur = lines,
                     // SPEC §8: a construct outside the subset is a hard error,
                     // never a silent empty node-set.
@@ -1000,9 +1012,12 @@ pub fn eval_reporting(
                 }
             }
             QueryOp::Find(css) => {
-                let doc = Html::parse_document(&cur.join("\n"));
+                let doc = match dialect.document(&cur) {
+                    Ok(d) => d,
+                    Err(e) => return QueryResult::Error(e),
+                };
                 cur = match Selector::parse(css) {
-                    Ok(sel) => doc.select(&sel).map(|el| el.html()).collect(),
+                    Ok(sel) => doc.select(&sel).map(|el| dialect.source(el)).collect(),
                     Err(e) => {
                         return QueryResult::Error(format!(
                             "find: `{css}` is not a valid CSS selector ({e})"
@@ -1013,17 +1028,19 @@ pub fn eval_reporting(
             QueryOp::Attr(name) => {
                 let mut out = Vec::with_capacity(cur.len());
                 for l in &cur {
-                    let frag = Html::parse_fragment(l);
-                    if let Some(v) = first_element(&frag).and_then(|e| e.value().attr(name)) {
-                        out.push(v.to_string());
-                    }
+                    let frag = dialect.fragment(l);
+                    let hit = dialect.first_element(&frag).and_then(|e| {
+                        let mut attrs = e.value().attrs.iter();
+                        attrs.find(|(k, _)| crate::xmldoc::qname(k) == *name)
+                    });
+                    out.extend(hit.map(|(_, v)| v.to_string()));
                 }
                 cur = out;
             }
             QueryOp::Text => {
                 for l in cur.iter_mut() {
-                    let frag = Html::parse_fragment(l);
-                    if let Some(e) = first_element(&frag) {
+                    let frag = dialect.fragment(l);
+                    if let Some(e) = dialect.first_element(&frag) {
                         // xpath `text()` is the element's DIRECT child text nodes,
                         // not all descendant text — `e.text()` would also fold in a
                         // child element's text (e.g. `<a>1<b>X</b>2</a>` -> `1X2`).
@@ -1908,6 +1925,7 @@ pub fn is_line_streamable(ops: &[QueryOp]) -> bool {
         matches!(
             op,
             QueryOp::JsonDocs
+                | QueryOp::XmlIn
                 | QueryOp::Match(_)
                 | QueryOp::Reject(_)
                 | QueryOp::Field(_)
@@ -2671,12 +2689,57 @@ fn value_to_f64(v: &Value) -> f64 {
 }
 
 /// Render a JSON scalar as a plain string; containers as compact JSON.
-/// The first real element of a parsed fragment, skipping the synthetic
-/// `html`/`head`/`body` wrappers that `Html::parse_fragment` inserts.
-fn first_element(frag: &Html) -> Option<ElementRef<'_>> {
-    let star = Selector::parse("*").ok()?;
-    frag.select(&star)
-        .find(|e| !matches!(e.value().name(), "html" | "head" | "body"))
+/// The language the markup verbs (`find`, `sel`, `attr`, `text`, an XPath step)
+/// read the stream in. Plain `in` and `in.html` are HTML.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Markup {
+    Html,
+    /// Right after `in.xml`: the stream is the document itself.
+    XmlDocument,
+    /// Further down an `in.xml` pipeline: lines an earlier verb produced.
+    XmlFragments,
+}
+
+impl Markup {
+    /// The whole stream as one tree.
+    fn document(self, lines: &[String]) -> Result<Html, String> {
+        let src = lines.join("\n");
+        match self {
+            Markup::Html => Ok(Html::parse_document(&src)),
+            _ => crate::xmldoc::parse(&src),
+        }
+    }
+
+    /// One line as a tree. A line that is not markup (the output of `text`, an
+    /// attribute value) has no elements, which is not an error.
+    fn fragment(self, line: &str) -> Html {
+        match self {
+            Markup::Html => Html::parse_fragment(line),
+            _ => crate::xmldoc::parse(line).unwrap_or_else(|_| Html::new_document()),
+        }
+    }
+
+    /// The first real element of a fragment, skipping the `html`/`head`/`body`
+    /// wrappers that `Html::parse_fragment` inserts.
+    fn first_element(self, frag: &Html) -> Option<ElementRef<'_>> {
+        let wrapper = |e: &ElementRef| matches!(e.value().name(), "html" | "head" | "body");
+        frag.tree
+            .nodes()
+            .filter_map(ElementRef::wrap)
+            .find(|e| self != Markup::Html || !wrapper(e))
+    }
+
+    /// An element written back out.
+    fn source(self, el: ElementRef<'_>) -> String {
+        match self {
+            Markup::Html => el.html(),
+            _ => {
+                let mut out = String::new();
+                crate::xmldoc::serialize(*el, &mut out);
+                out
+            }
+        }
+    }
 }
 
 fn json_to_string(v: &Value) -> String {

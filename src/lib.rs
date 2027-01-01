@@ -46,6 +46,7 @@ pub mod theme;
 pub mod tiers;
 pub mod tui;
 pub mod web;
+pub mod xmldoc;
 pub mod xpath;
 pub mod xpath_eval;
 pub mod xpath_syntax;

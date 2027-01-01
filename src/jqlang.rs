@@ -7441,6 +7441,10 @@ fn coerce_to_tag(v: &JqVal, tag: &str) -> Option<JqVal> {
 }
 
 /// Read a file, reporting yq's own message shape on failure.
+fn read_xml(src: &str) -> R<JqVal> {
+    crate::yqfmt::from_xml(src).map_err(JqErr::msg)
+}
+
 fn read_file(path: &str) -> R<String> {
     std::fs::read_to_string(path).map_err(|e| JqErr::msg(format!("failed to load {path}: {e}")))
 }
@@ -7583,7 +7587,7 @@ fn yq_builtin(
             let n = one(it, &args[0], input, env)?.as_f64().unwrap_or(2.0);
             out(JqVal::str(crate::yqfmt::to_xml(input, n.max(0.0) as usize)))
         }
-        ("from_xml", 0) => out(crate::yqfmt::from_xml(&want_str(input, "parsed as XML")?)),
+        ("from_xml", 0) => out(read_xml(&want_str(input, "parsed as XML")?)?),
         ("to_props", 0) => out(JqVal::str(crate::yqfmt::to_props(input))),
         ("from_props", 0) => out(crate::yqfmt::from_props(&want_str(
             input,
@@ -7631,7 +7635,7 @@ fn yq_builtin(
         }
         ("load_str", 1) => out(JqVal::str(read_file(&str_arg(0)?)?)),
         ("load_props", 1) => out(crate::yqfmt::from_props(&read_file(&str_arg(0)?)?)),
-        ("load_xml", 1) => out(crate::yqfmt::from_xml(&read_file(&str_arg(0)?)?)),
+        ("load_xml", 1) => out(read_xml(&read_file(&str_arg(0)?)?)?),
 
         // ── dates ───────────────────────────────────────────────────────────
         ("format_datetime", 1) => {

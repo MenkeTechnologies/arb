@@ -28,9 +28,11 @@
 //!   stream parsed as one document, because `/` means the document root.
 //! * A RELATIVE expression (`@href`, `text()`, `a/b`, `count(p)`) is evaluated
 //!   PER LINE with the context node set to that line's first element, so it
-//!   composes with whatever step produced those lines.
+//!   composes with whatever step produced those lines. The exception is a
+//!   relative path that is the FIRST step after `in.xml`: nothing has produced
+//!   lines yet, so its context is the document, as it is for `xmllint`.
 
-use crate::query::QueryOp;
+use crate::query::{Markup, QueryOp};
 use crate::xpath_syntax::{self, Expr, PathStart};
 
 /// Parse an XPath literal, or report why it is not one.
@@ -104,10 +106,16 @@ pub struct XPath {
 
 impl XPath {
     /// Evaluate over the current stream lines, returning the output lines.
-    pub fn run(&self, lines: &[String]) -> Result<Vec<String>, String> {
+    pub fn run(&self, lines: &[String], markup: Markup) -> Result<Vec<String>, String> {
         use crate::xpath_eval::{eval, render, Doc};
-        if !self.per_line {
-            let doc = Doc::parse(&lines.join("\n"));
+        // The XML document itself is never one element per line, so a path that
+        // opens the pipeline starts at the document root, as `xmllint`'s does.
+        if !self.per_line || markup == Markup::XmlDocument {
+            let src = lines.join("\n");
+            let doc = match markup {
+                Markup::Html => Doc::parse(&src),
+                _ => Doc::parse_xml(&src)?,
+            };
             let v = eval(&doc, &self.expr, doc.root())
                 .map_err(|e| format!("xpath: {e} in `{}`", self.src))?;
             return Ok(render(&doc, &v));
@@ -116,8 +124,20 @@ impl XPath {
         // element, so a chain like `//a` then `@href` behaves as it reads.
         let mut out = Vec::new();
         for l in lines {
-            let doc = Doc::parse(l);
-            let ctx = first_element(&doc).unwrap_or_else(|| doc.root());
+            // A line that is not markup came from `text()` or an attribute step.
+            let (doc, ctx) = match markup {
+                Markup::Html => {
+                    let doc = Doc::parse(l);
+                    let ctx = first_element(&doc);
+                    (doc, ctx)
+                }
+                _ => {
+                    let doc = Doc::parse_xml(l).unwrap_or_else(|_| Doc::parse_text(l));
+                    let ctx = doc.document_nodes().get(1).copied();
+                    (doc, ctx)
+                }
+            };
+            let ctx = ctx.unwrap_or_else(|| doc.root());
             let v =
                 eval(&doc, &self.expr, ctx).map_err(|e| format!("xpath: {e} in `{}`", self.src))?;
             out.extend(render(&doc, &v));

@@ -287,19 +287,59 @@ fn xml_escape(s: &str) -> String {
         .replace('"', "&quot;")
 }
 
-/// `from_xml`: a small well-formed-XML reader in `yq`'s shape — elements become
-/// keys, repeated siblings become an array, attributes become `+@name` and mixed
-/// text becomes `+content`. Every leaf is a STRING, as `yq -p=xml` produces.
-pub fn from_xml(src: &str) -> JqVal {
-    let mut p = XmlParser {
-        b: src.as_bytes(),
-        i: 0,
-    };
+/// `from_xml`, in the shape `yq -p=xml` decodes to: elements become keys,
+/// repeated siblings an array, attributes `+@name`, a processing instruction
+/// (the XML declaration included) `+p_name`, the DOCTYPE `+directive`, and text
+/// beside any of those `+content`, one entry per run between child elements. An
+/// element holding nothing is `null`; every other leaf is a STRING.
+pub fn from_xml(src: &str) -> Result<JqVal, String> {
+    // yq's decoder is not strict about entities: an undefined one stays text.
+    let doc = crate::xmldoc::parse_with(src, true)?;
+    Ok(xml_value(doc.tree.root()))
+}
+
+fn xml_value(node: ego_tree::NodeRef<'_, scraper::Node>) -> JqVal {
+    use scraper::Node;
     let mut pairs: Vec<(Rc<str>, JqVal)> = Vec::new();
-    while let Some((name, val)) = p.element() {
-        add_child(&mut pairs, &name, val);
+    let mut text = Vec::new();
+    for c in node.children() {
+        if let Node::Text(t) = c.value() {
+            let run = t.text.trim();
+            if !run.is_empty() {
+                text.push(JqVal::str(run));
+            }
+        }
     }
-    JqVal::obj(pairs)
+    let content = match text.len() {
+        0 => None,
+        1 => text.pop(),
+        _ => Some(JqVal::arr(text)),
+    };
+    for (k, v) in node.value().as_element().iter().flat_map(|e| &e.attrs) {
+        let key = format!("+@{}", crate::xmldoc::qname(k));
+        pairs.push((Rc::from(key), JqVal::str(&**v)));
+    }
+    for c in node.children() {
+        match c.value() {
+            Node::Element(e) => add_child(&mut pairs, &crate::xmldoc::qname(&e.name), xml_value(c)),
+            Node::ProcessingInstruction(p) => add_child(
+                &mut pairs,
+                &format!("+p_{}", p.target),
+                JqVal::str(&*p.data),
+            ),
+            Node::Doctype(d) => add_child(&mut pairs, "+directive", JqVal::str(&*d.name)),
+            _ => {}
+        }
+    }
+    match content {
+        Some(text) if pairs.is_empty() => text,
+        Some(text) => {
+            pairs.insert(0, (Rc::from("+content"), text));
+            JqVal::obj(pairs)
+        }
+        None if pairs.is_empty() => JqVal::Null,
+        None => JqVal::obj(pairs),
+    }
 }
 
 /// Append `val` under `name`, promoting to an array when the name repeats —
@@ -320,132 +360,6 @@ fn add_child(pairs: &mut Vec<(Rc<str>, JqVal)>, name: &str, val: JqVal) {
         }
         None => pairs.push((Rc::from(name), val)),
     }
-}
-
-struct XmlParser<'a> {
-    b: &'a [u8],
-    i: usize,
-}
-
-impl XmlParser<'_> {
-    fn skip_ws(&mut self) {
-        while self.i < self.b.len() && self.b[self.i].is_ascii_whitespace() {
-            self.i += 1;
-        }
-    }
-
-    /// Parse the next element, or `None` at a closing tag / end of input.
-    fn element(&mut self) -> Option<(String, JqVal)> {
-        self.skip_ws();
-        if self.i >= self.b.len() || self.b[self.i] != b'<' {
-            return None;
-        }
-        // A declaration, comment or closing tag is not an element start.
-        if matches!(self.b.get(self.i + 1), Some(b'/') | Some(b'?') | Some(b'!')) {
-            return None;
-        }
-        self.i += 1;
-        let name = self.take_name();
-        let mut attrs: Vec<(Rc<str>, JqVal)> = Vec::new();
-        loop {
-            self.skip_ws();
-            match self.b.get(self.i) {
-                Some(b'>') => {
-                    self.i += 1;
-                    break;
-                }
-                Some(b'/') => {
-                    self.i += 2; // `/>`
-                    return Some((name, JqVal::obj(attrs)));
-                }
-                None => return Some((name, JqVal::obj(attrs))),
-                _ => {
-                    let an = self.take_name();
-                    if an.is_empty() {
-                        self.i += 1;
-                        continue;
-                    }
-                    self.skip_ws();
-                    let mut av = String::new();
-                    if self.b.get(self.i) == Some(&b'=') {
-                        self.i += 1;
-                        self.skip_ws();
-                        av = self.take_quoted();
-                    }
-                    attrs.push((Rc::from(format!("+@{an}").as_str()), JqVal::str(av)));
-                }
-            }
-        }
-        let mut kids: Vec<(Rc<str>, JqVal)> = Vec::new();
-        let mut text = String::new();
-        loop {
-            let before = self.i;
-            while self.i < self.b.len() && self.b[self.i] != b'<' {
-                self.i += 1;
-            }
-            text.push_str(&xml_unescape(&String::from_utf8_lossy(
-                &self.b[before..self.i],
-            )));
-            if self.b.get(self.i + 1) == Some(&b'/') || self.i >= self.b.len() {
-                // Consume `</name>`.
-                while self.i < self.b.len() && self.b[self.i] != b'>' {
-                    self.i += 1;
-                }
-                self.i += 1;
-                break;
-            }
-            match self.element() {
-                Some((kn, kv)) => add_child(&mut kids, &kn, kv),
-                None => break,
-            }
-        }
-        let text = text.trim().to_string();
-        if kids.is_empty() && attrs.is_empty() {
-            return Some((name, JqVal::str(text)));
-        }
-        let mut pairs = kids;
-        if !text.is_empty() {
-            pairs.insert(0, (Rc::from("+content"), JqVal::str(text)));
-        }
-        pairs.extend(attrs);
-        Some((name, JqVal::obj(pairs)))
-    }
-
-    fn take_name(&mut self) -> String {
-        let start = self.i;
-        while self.i < self.b.len()
-            && !self.b[self.i].is_ascii_whitespace()
-            && !matches!(self.b[self.i], b'>' | b'/' | b'=')
-        {
-            self.i += 1;
-        }
-        String::from_utf8_lossy(&self.b[start..self.i]).into_owned()
-    }
-
-    fn take_quoted(&mut self) -> String {
-        let q = match self.b.get(self.i) {
-            Some(&c @ (b'"' | b'\'')) => {
-                self.i += 1;
-                c
-            }
-            _ => return String::new(),
-        };
-        let start = self.i;
-        while self.i < self.b.len() && self.b[self.i] != q {
-            self.i += 1;
-        }
-        let s = String::from_utf8_lossy(&self.b[start..self.i]).into_owned();
-        self.i += 1;
-        xml_unescape(&s)
-    }
-}
-
-fn xml_unescape(s: &str) -> String {
-    s.replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&apos;", "'")
-        .replace("&amp;", "&")
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

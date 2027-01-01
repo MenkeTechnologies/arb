@@ -24,6 +24,7 @@ use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasherDefault, Hasher};
 
 use ego_tree::NodeId;
+use html5ever::QualName;
 use scraper::{ElementRef, Html};
 
 use crate::xpath_syntax::{Axis, Expr, NodeTest, PathStart, Principal, RelOp, Step};
@@ -115,10 +116,12 @@ type NodeMap<V> = HashMap<NodeId, V, BuildHasherDefault<NodeHasher>>;
 pub enum XNode {
     Tree(NodeId),
     Attr(NodeId, usize),
+    /// A namespace node (§5.4), addressed as (element, index into the
+    /// namespaces in scope on it). Only XML input has any.
+    Ns(NodeId, usize),
 }
 
-/// The seven node types of §5. `Namespace` never occurs for HTML input but is
-/// carried so the namespace axis has a principal type to be empty of.
+/// The seven node types of §5.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
     Root,
@@ -133,6 +136,9 @@ pub enum Kind {
 /// A parsed document plus the indexes the evaluator needs.
 pub struct Doc {
     html: Html,
+    /// Read by [`crate::xmldoc`]: names are case-sensitive and may carry a
+    /// namespace, and a node serializes as XML.
+    xml: bool,
     /// Document order, pre-order over the VISIBLE tree.
     order: NodeMap<usize>,
     /// Nodes outside the XPath data model: the doctype, and an empty `<head>`
@@ -178,6 +184,27 @@ impl Doc {
                 hidden.insert(n.id());
             }
         }
+        Doc::index(html, hidden, false)
+    }
+
+    /// Read `src` as XML (`in.xml`), refusing what is not well-formed.
+    pub fn parse_xml(src: &str) -> Result<Doc, String> {
+        let tree = crate::xmldoc::parse(src)?;
+        let prolog = tree.tree.nodes();
+        let prolog = prolog.filter(|n| crate::xmldoc::is_prolog(n.value()));
+        let hidden = prolog.map(|n| n.id()).collect();
+        Ok(Doc::index(tree, hidden, true))
+    }
+
+    /// A tree holding nothing but the text `src`.
+    pub fn parse_text(src: &str) -> Doc {
+        let mut html = Html::new_document();
+        let text = scraper::node::Text { text: src.into() };
+        html.tree.root_mut().append(scraper::Node::Text(text));
+        Doc::index(html, HashSet::new(), true)
+    }
+
+    fn index(html: Html, hidden: HashSet<NodeId>, xml: bool) -> Doc {
         let mut order = NodeMap::default();
         let mut stack = vec![html.tree.root().id()];
         // Pre-order DFS, children pushed in reverse so they pop in order.
@@ -199,6 +226,7 @@ impl Doc {
         }
         let mut doc = Doc {
             html,
+            xml,
             order,
             hidden,
             ordered: Vec::new(),
@@ -247,8 +275,9 @@ impl Doc {
 
     fn index_of(&self, n: XNode) -> usize {
         match n {
-            XNode::Tree(id) => *self.order.get(&id).unwrap_or(&0),
-            XNode::Attr(id, _) => *self.order.get(&id).unwrap_or(&0),
+            XNode::Tree(id) | XNode::Attr(id, _) | XNode::Ns(id, _) => {
+                *self.order.get(&id).unwrap_or(&0)
+            }
         }
     }
 
@@ -257,7 +286,7 @@ impl Doc {
             XNode::Tree(id) => *self.end.get(&id).unwrap_or(&0),
             // An attribute has no descendants; `following` from it starts after
             // its OWNING element's subtree (§2.2 counts document order).
-            XNode::Attr(id, _) => *self.end.get(&id).unwrap_or(&0),
+            XNode::Attr(id, _) | XNode::Ns(id, _) => *self.end.get(&id).unwrap_or(&0),
         }
     }
 
@@ -269,19 +298,23 @@ impl Doc {
         !self.hidden.contains(&id)
     }
 
-    /// Sort key: an element's attributes sit immediately after it and before its
-    /// children (§5.3 leaves their relative order implementation-dependent;
-    /// source order is what the reference reports).
-    fn key(&self, n: XNode) -> (usize, usize) {
+    /// Sort key: an element's namespace nodes, then its attributes, sit
+    /// immediately after it and before its children (§5; §5.3 leaves the
+    /// attributes' relative order implementation-dependent, and source order is
+    /// what the reference reports).
+    fn key(&self, n: XNode) -> (usize, usize, usize) {
+        let at = |id| *self.order.get(&id).unwrap_or(&usize::MAX);
         match n {
-            XNode::Tree(id) => (*self.order.get(&id).unwrap_or(&usize::MAX), 0),
-            XNode::Attr(id, i) => (*self.order.get(&id).unwrap_or(&usize::MAX), i + 1),
+            XNode::Tree(id) => (at(id), 0, 0),
+            XNode::Ns(id, i) => (at(id), 1, i),
+            XNode::Attr(id, i) => (at(id), 2, i),
         }
     }
 
     pub fn kind(&self, n: XNode) -> Kind {
         match n {
             XNode::Attr(..) => Kind::Attribute,
+            XNode::Ns(..) => Kind::Namespace,
             XNode::Tree(id) => match self.html.tree.get(id).map(|n| n.value()) {
                 Some(scraper::node::Node::Document | scraper::node::Node::Fragment) => Kind::Root,
                 Some(scraper::node::Node::Element(_)) => Kind::Element,
@@ -293,10 +326,34 @@ impl Doc {
         }
     }
 
-    /// §5: the expanded name of a node, or `None` for the types that have none.
+    /// §5: the expanded name of an element or attribute, as the parser stored
+    /// it, or `None` for the types that have none.
+    fn expanded(&self, n: XNode) -> Option<&QualName> {
+        let (XNode::Tree(id) | XNode::Attr(id, _) | XNode::Ns(id, _)) = n;
+        let e = self.html.tree.get(id)?.value().as_element()?;
+        match n {
+            XNode::Tree(_) => Some(&e.name),
+            XNode::Attr(_, i) => e.attrs.get_index(i).map(|(k, _)| k),
+            XNode::Ns(..) => None,
+        }
+    }
+
+    /// The `i`th namespace in scope on an element: its prefix and URI.
+    fn ns_at(&self, id: NodeId, i: usize) -> Option<(String, String)> {
+        let node = self.html.tree.get(id)?;
+        crate::xmldoc::in_scope(node).into_iter().nth(i)
+    }
+
+    /// §4.1 `name()`: the name as written, prefix included.
     pub fn name(&self, n: XNode) -> Option<String> {
+        if self.xml {
+            if let Some(q) = self.expanded(n) {
+                return Some(crate::xmldoc::qname(q));
+            }
+        }
         match n {
             XNode::Attr(id, i) => self.attr_at(id, i).map(|(k, _)| k),
+            XNode::Ns(id, i) => self.ns_at(id, i).map(|(p, _)| p),
             XNode::Tree(id) => match self.html.tree.get(id).map(|n| n.value()) {
                 Some(scraper::node::Node::Element(e)) => Some(e.name().to_string()),
                 Some(scraper::node::Node::ProcessingInstruction(p)) => Some(p.target.to_string()),
@@ -317,6 +374,7 @@ impl Doc {
     pub fn string_value(&self, n: XNode) -> String {
         match n {
             XNode::Attr(id, i) => self.attr_at(id, i).map(|(_, v)| v).unwrap_or_default(),
+            XNode::Ns(id, i) => self.ns_at(id, i).map(|(_, v)| v).unwrap_or_default(),
             XNode::Tree(id) => match self.html.tree.get(id).map(|x| x.value()) {
                 // §5.7: a text node's string-value is its character data.
                 Some(scraper::node::Node::Text(t)) => t.text.to_string(),
@@ -348,7 +406,16 @@ impl Doc {
     /// normalization `scripts/jq_parity.sh` applies to the reference.
     pub fn render(&self, n: XNode) -> String {
         match n {
-            XNode::Attr(..) => self.string_value(n),
+            XNode::Attr(..) | XNode::Ns(..) => self.string_value(n),
+            // A text node stays its characters in either dialect: the stream
+            // carries text, and the next verb expects `a & b`, not markup.
+            XNode::Tree(id) if self.xml && self.kind(n) != Kind::Text => {
+                let mut out = String::new();
+                if let Some(node) = self.html.tree.get(id) {
+                    crate::xmldoc::serialize(node, &mut out);
+                }
+                out
+            }
             XNode::Tree(id) => match self.html.tree.get(id).map(|x| x.value()) {
                 Some(scraper::node::Node::Element(_)) => {
                     // Fast path: with nothing hidden underneath, html5ever's own
@@ -450,7 +517,7 @@ impl Doc {
         match n {
             // §5.3: "the element is the parent of each of these attribute
             // nodes", even though an attribute is not a child of the element.
-            XNode::Attr(id, _) => Some(XNode::Tree(id)),
+            XNode::Attr(id, _) | XNode::Ns(id, _) => Some(XNode::Tree(id)),
             XNode::Tree(id) => {
                 let mut cur = self.html.tree.get(id)?.parent()?;
                 while !self.visible(cur.id()) {
@@ -463,7 +530,7 @@ impl Doc {
 
     fn children_of(&self, n: XNode) -> Vec<XNode> {
         match n {
-            XNode::Attr(..) => Vec::new(),
+            XNode::Attr(..) | XNode::Ns(..) => Vec::new(),
             XNode::Tree(id) => {
                 let Some(node) = self.html.tree.get(id) else {
                     return Vec::new();
@@ -513,7 +580,7 @@ impl Doc {
         };
         // An attribute node has no siblings on these axes (§2.2 defines them
         // over children of the parent, and an attribute is not a child).
-        if matches!(n, XNode::Attr(..)) {
+        if !matches!(n, XNode::Tree(_)) {
             return Vec::new();
         }
         let kids = self.children_of(p);
@@ -567,10 +634,27 @@ impl Doc {
     fn attributes_of(&self, n: XNode) -> Vec<XNode> {
         match n {
             XNode::Tree(id) => match self.html.tree.get(id).and_then(|x| x.value().as_element()) {
-                Some(e) => (0..e.attrs().count()).map(|i| XNode::Attr(id, i)).collect(),
+                // §5.3: a namespace declaration is not an attribute node.
+                Some(e) => (e.attrs.keys().enumerate())
+                    .filter(|(_, k)| !(self.xml && crate::xmldoc::is_ns_decl(k)))
+                    .map(|(i, _)| XNode::Attr(id, i))
+                    .collect(),
                 None => Vec::new(),
             },
-            XNode::Attr(..) => Vec::new(),
+            XNode::Attr(..) | XNode::Ns(..) => Vec::new(),
+        }
+    }
+
+    /// §2.2's namespace axis. HTML input carries no namespace declarations
+    /// libxml2 reports either, so there it is legitimately empty.
+    fn namespaces_of(&self, n: XNode) -> Vec<XNode> {
+        match n {
+            XNode::Tree(id) if self.xml && self.kind(n) == Kind::Element => {
+                let node = self.html.tree.get(id).expect("n is in this tree");
+                let count = crate::xmldoc::in_scope(node).len();
+                (0..count).map(|i| XNode::Ns(id, i)).collect()
+            }
+            _ => Vec::new(),
         }
     }
 
@@ -598,9 +682,7 @@ impl Doc {
             Axis::Following => self.following_of(n),
             Axis::Preceding => self.preceding_of(n),
             Axis::Attribute => self.attributes_of(n),
-            // HTML input carries no namespace declarations libxml2 reports
-            // either, so this axis is legitimately empty rather than refused.
-            Axis::Namespace => Vec::new(),
+            Axis::Namespace => self.namespaces_of(n),
         }
     }
 
@@ -619,15 +701,27 @@ impl Doc {
                     }
             }
             NodeTest::Any => principal_kind(axis.principal()) == kind,
-            NodeTest::AnyInPrefix(_) => {
-                // HTML has no prefixed names to match; libxml2 reports none for
-                // HTML input either, so this selects nothing rather than
-                // pretending the prefix matched.
-                false
+            // HTML has no prefixed names to match, so this selects nothing there.
+            NodeTest::AnyInPrefix(want) => {
+                self.xml
+                    && principal_kind(axis.principal()) == kind
+                    && self.expanded(n).and_then(|q| q.prefix.as_deref()) == Some(want.as_str())
             }
             NodeTest::Name(want) => {
                 if principal_kind(axis.principal()) != kind {
                     return false;
+                }
+                if self.xml {
+                    // §2.3: an unprefixed test names a node in NO namespace, so
+                    // `//entry` does not match an element a default `xmlns`
+                    // put in one. A prefix means what the document says it does.
+                    let Some(q) = self.expanded(n) else {
+                        return self.name(n).as_ref() == Some(want);
+                    };
+                    return match want.split_once(':') {
+                        Some((p, l)) => q.prefix.as_deref() == Some(p) && *q.local == *l,
+                        None => q.prefix.is_none() && q.ns.is_empty() && *q.local == **want,
+                    };
                 }
                 match self.name(n) {
                     // HTML names are matched case-insensitively: html5ever
@@ -646,8 +740,17 @@ impl Doc {
         while let Some(c) = cur {
             if let XNode::Tree(id) = c {
                 if let Some(e) = self.html.tree.get(id).and_then(|x| x.value().as_element()) {
-                    if let Some(v) = e.attr("xml:lang").or_else(|| e.attr("lang")) {
-                        return Some(v.to_string());
+                    let hit = if self.xml {
+                        let xml_lang =
+                            |q: &QualName| &*q.ns == crate::xmldoc::XML_NS && &*q.local == "lang";
+                        let found = e.attrs.iter().find(|(q, _)| xml_lang(q));
+                        found.map(|(_, v)| v.to_string())
+                    } else {
+                        let v = e.attr("xml:lang").or_else(|| e.attr("lang"));
+                        v.map(str::to_string)
+                    };
+                    if hit.is_some() {
+                        return hit;
                     }
                 }
             }
@@ -1127,7 +1230,15 @@ fn call(doc: &Doc, name: &str, args: &[Expr], c: Ctx) -> Result<Value, String> {
             for n in doc.document_nodes() {
                 if let XNode::Tree(tid) = n {
                     if let Some(e) = doc.html.tree.get(tid).and_then(|x| x.value().as_element()) {
-                        if e.attr("id").is_some_and(|v| ids.iter().any(|i| i == v)) {
+                        // Without a DTD the one ID-typed attribute XML has is
+                        // `xml:id`; HTML's is `id`.
+                        let id = match doc.xml {
+                            true => (e.attrs.iter())
+                                .find(|(q, _)| crate::xmldoc::qname(q) == "xml:id")
+                                .map(|(_, v)| &**v),
+                            false => e.attr("id"),
+                        };
+                        if id.is_some_and(|v| ids.iter().any(|i| i == v)) {
                             out.push(n);
                         }
                     }
@@ -1136,22 +1247,21 @@ fn call(doc: &Doc, name: &str, args: &[Expr], c: Ctx) -> Result<Value, String> {
             sort_unique(doc, &mut out);
             Value::NodeSet(out)
         }
-        "local-name" | "name" => {
+        "local-name" | "name" | "namespace-uri" => {
             arity(name, args, 0, 1)?;
             let n = if args.is_empty() {
                 Some(c.node)
             } else {
                 nodeset(0)?.first().copied()
             };
-            Value::Str(n.and_then(|n| doc.name(n)).unwrap_or_default())
-        }
-        "namespace-uri" => {
-            arity(name, args, 0, 1)?;
-            // HTML input has no namespace URIs the reference reports either.
-            if !args.is_empty() {
-                nodeset(0)?;
-            }
-            Value::Str(String::new())
+            // HTML input has no prefixes or namespace URIs the reference
+            // reports either, so there the name is all there is.
+            let q = n.filter(|_| doc.xml).and_then(|n| doc.expanded(n));
+            Value::Str(match (name, q) {
+                ("namespace-uri", q) => q.map(|q| q.ns.to_string()).unwrap_or_default(),
+                ("local-name", Some(q)) => q.local.to_string(),
+                _ => n.and_then(|n| doc.name(n)).unwrap_or_default(),
+            })
         }
         // §4.2 string functions.
         "string" => {

@@ -2014,9 +2014,14 @@ fn pipeline_from_body(
                 return Ok(());
             }
             match c.name.as_str() {
-                "in" | "in.html" | "in.xml" | "in.logfmt" => {
+                "in" | "in.html" | "in.logfmt" => {
                     saw_in = true;
                     json_values = false;
+                }
+                "in.xml" => {
+                    saw_in = true;
+                    json_values = false;
+                    ops.push(QueryOp::XmlIn);
                 }
                 "in.json" => {
                     saw_in = true;
