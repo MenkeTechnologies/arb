@@ -504,122 +504,6 @@ fn parse_terms(fuzzy: bool, case: Case, query: &str) -> Vec<Vec<Term>> {
     sets
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn terms(query: &str) -> Vec<Vec<Term>> {
-        parse_terms(true, Case::Smart, query)
-    }
-
-    #[test]
-    fn space_separated_terms_are_anded() {
-        let p = Pattern::build("usr bin", false, true, Case::Smart);
-        assert_eq!(p.term_sets.len(), 2);
-        assert!(p.score("/usr/local/bin").is_some());
-        assert!(p.score("/usr/local/lib").is_none());
-        assert!(p.score("/opt/bin").is_none());
-    }
-
-    #[test]
-    fn bar_makes_an_or_set() {
-        let p = Pattern::build("^/usr | ^/opt", false, true, Case::Smart);
-        assert_eq!(p.term_sets.len(), 1);
-        assert_eq!(p.term_sets[0].len(), 2);
-        assert!(p.score("/usr/bin").is_some());
-        assert!(p.score("/opt/bin").is_some());
-        assert!(p.score("/var/bin").is_none());
-    }
-
-    #[test]
-    fn sigils_select_the_term_type() {
-        assert_eq!(terms("'abc")[0][0].typ, TermType::Exact);
-        assert_eq!(terms("^abc")[0][0].typ, TermType::Prefix);
-        assert_eq!(terms("abc$")[0][0].typ, TermType::Suffix);
-        assert_eq!(terms("^abc$")[0][0].typ, TermType::Equal);
-        assert_eq!(terms("'abc'")[0][0].typ, TermType::ExactBoundary);
-        // `!` alone is an exact inverse; `!'` is a FUZZY inverse.
-        assert!(terms("!abc")[0][0].inv);
-        assert_eq!(terms("!abc")[0][0].typ, TermType::Exact);
-        assert_eq!(terms("!'abc")[0][0].typ, TermType::Fuzzy);
-        assert_eq!(terms("!^abc")[0][0].typ, TermType::Prefix);
-        // A lone `$` is a term, not a suffix marker.
-        assert_eq!(terms("$")[0][0].typ, TermType::Fuzzy);
-    }
-
-    #[test]
-    fn inverse_term_rejects_only_what_it_matches() {
-        let p = Pattern::build("!log", false, true, Case::Smart);
-        assert!(p.score("main.rs").is_some());
-        assert!(p.score("main.log").is_none());
-        // Only inverse terms → fzf keeps input order rather than ranking.
-        assert!(!p.sortable);
-        assert!(!p.cacheable);
-    }
-
-    #[test]
-    fn prefix_and_suffix_anchor() {
-        let p = Pattern::build("^src", false, true, Case::Smart);
-        assert!(p.score("src/main.rs").is_some());
-        assert!(p.score("lib/src/main.rs").is_none());
-        let p = Pattern::build("rs$", false, true, Case::Smart);
-        assert!(p.score("src/main.rs").is_some());
-        assert!(p.score("src/main.rs.bak").is_none());
-    }
-
-    #[test]
-    fn equal_matches_the_whole_line_only() {
-        let p = Pattern::build("^main.rs$", false, true, Case::Smart);
-        assert!(p.score("main.rs").is_some());
-        assert!(p.score("  main.rs  ").is_some()); // surrounding space is trimmed
-        assert!(p.score("src/main.rs").is_none());
-    }
-
-    #[test]
-    fn escaped_space_stays_in_the_term() {
-        let p = Pattern::build("my\\ file", false, true, Case::Smart);
-        assert_eq!(p.term_sets.len(), 1);
-        assert_eq!(p.term_sets[0][0].text.iter().collect::<String>(), "my file");
-    }
-
-    #[test]
-    fn cacheable_only_for_plain_and_terms() {
-        // Plain terms can only narrow as the query grows — the picker's
-        // incremental re-filter depends on this being right.
-        assert!(Pattern::build("abc", false, true, Case::Smart).cacheable);
-        assert!(Pattern::build("abc def", false, true, Case::Smart).cacheable);
-        assert!(!Pattern::build("abc | def", false, true, Case::Smart).cacheable);
-        assert!(!Pattern::build("!abc", false, true, Case::Smart).cacheable);
-        assert!(!Pattern::build("^abc", false, true, Case::Smart).cacheable);
-        assert!(!Pattern::build("'abc", false, true, Case::Smart).cacheable);
-    }
-
-    #[test]
-    fn non_extended_treats_the_query_as_one_term() {
-        let p = Pattern::build("usr bin", false, false, Case::Smart);
-        assert!(p.term_sets.is_empty());
-        // The space is part of the pattern, so it must appear in the line.
-        assert!(p.score("usr x bin").is_some());
-        assert!(p.score("/usr/local/bin").is_none());
-    }
-
-    #[test]
-    fn smart_case_is_per_term() {
-        let p = Pattern::build("readme Cargo", false, true, Case::Smart);
-        assert!(!p.term_sets[0][0].case_sensitive);
-        assert!(p.term_sets[1][0].case_sensitive);
-        assert!(p.score("README / Cargo.toml").is_some());
-        assert!(p.score("README / cargo.toml").is_none());
-    }
-
-    #[test]
-    fn empty_query_matches_everything() {
-        let p = Pattern::build("", false, true, Case::Smart);
-        assert!(p.is_empty());
-        assert_eq!(p.score("anything"), Some(0));
-    }
-}
-
 /// Where a pattern matched a line, folded across every term set — fzf's
 /// `buildResult` inputs (result.go:32). `min_begin`/`min_end`/`max_end` are
 /// character indices; a term that located nothing (a satisfied `!term`)
@@ -845,4 +729,120 @@ pub fn scan_direction(criteria: &[Criterion]) -> (bool, bool) {
         }
     }
     (forward, with_pos)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn terms(query: &str) -> Vec<Vec<Term>> {
+        parse_terms(true, Case::Smart, query)
+    }
+
+    #[test]
+    fn space_separated_terms_are_anded() {
+        let p = Pattern::build("usr bin", false, true, Case::Smart);
+        assert_eq!(p.term_sets.len(), 2);
+        assert!(p.score("/usr/local/bin").is_some());
+        assert!(p.score("/usr/local/lib").is_none());
+        assert!(p.score("/opt/bin").is_none());
+    }
+
+    #[test]
+    fn bar_makes_an_or_set() {
+        let p = Pattern::build("^/usr | ^/opt", false, true, Case::Smart);
+        assert_eq!(p.term_sets.len(), 1);
+        assert_eq!(p.term_sets[0].len(), 2);
+        assert!(p.score("/usr/bin").is_some());
+        assert!(p.score("/opt/bin").is_some());
+        assert!(p.score("/var/bin").is_none());
+    }
+
+    #[test]
+    fn sigils_select_the_term_type() {
+        assert_eq!(terms("'abc")[0][0].typ, TermType::Exact);
+        assert_eq!(terms("^abc")[0][0].typ, TermType::Prefix);
+        assert_eq!(terms("abc$")[0][0].typ, TermType::Suffix);
+        assert_eq!(terms("^abc$")[0][0].typ, TermType::Equal);
+        assert_eq!(terms("'abc'")[0][0].typ, TermType::ExactBoundary);
+        // `!` alone is an exact inverse; `!'` is a FUZZY inverse.
+        assert!(terms("!abc")[0][0].inv);
+        assert_eq!(terms("!abc")[0][0].typ, TermType::Exact);
+        assert_eq!(terms("!'abc")[0][0].typ, TermType::Fuzzy);
+        assert_eq!(terms("!^abc")[0][0].typ, TermType::Prefix);
+        // A lone `$` is a term, not a suffix marker.
+        assert_eq!(terms("$")[0][0].typ, TermType::Fuzzy);
+    }
+
+    #[test]
+    fn inverse_term_rejects_only_what_it_matches() {
+        let p = Pattern::build("!log", false, true, Case::Smart);
+        assert!(p.score("main.rs").is_some());
+        assert!(p.score("main.log").is_none());
+        // Only inverse terms → fzf keeps input order rather than ranking.
+        assert!(!p.sortable);
+        assert!(!p.cacheable);
+    }
+
+    #[test]
+    fn prefix_and_suffix_anchor() {
+        let p = Pattern::build("^src", false, true, Case::Smart);
+        assert!(p.score("src/main.rs").is_some());
+        assert!(p.score("lib/src/main.rs").is_none());
+        let p = Pattern::build("rs$", false, true, Case::Smart);
+        assert!(p.score("src/main.rs").is_some());
+        assert!(p.score("src/main.rs.bak").is_none());
+    }
+
+    #[test]
+    fn equal_matches_the_whole_line_only() {
+        let p = Pattern::build("^main.rs$", false, true, Case::Smart);
+        assert!(p.score("main.rs").is_some());
+        assert!(p.score("  main.rs  ").is_some()); // surrounding space is trimmed
+        assert!(p.score("src/main.rs").is_none());
+    }
+
+    #[test]
+    fn escaped_space_stays_in_the_term() {
+        let p = Pattern::build("my\\ file", false, true, Case::Smart);
+        assert_eq!(p.term_sets.len(), 1);
+        assert_eq!(p.term_sets[0][0].text.iter().collect::<String>(), "my file");
+    }
+
+    #[test]
+    fn cacheable_only_for_plain_and_terms() {
+        // Plain terms can only narrow as the query grows — the picker's
+        // incremental re-filter depends on this being right.
+        assert!(Pattern::build("abc", false, true, Case::Smart).cacheable);
+        assert!(Pattern::build("abc def", false, true, Case::Smart).cacheable);
+        assert!(!Pattern::build("abc | def", false, true, Case::Smart).cacheable);
+        assert!(!Pattern::build("!abc", false, true, Case::Smart).cacheable);
+        assert!(!Pattern::build("^abc", false, true, Case::Smart).cacheable);
+        assert!(!Pattern::build("'abc", false, true, Case::Smart).cacheable);
+    }
+
+    #[test]
+    fn non_extended_treats_the_query_as_one_term() {
+        let p = Pattern::build("usr bin", false, false, Case::Smart);
+        assert!(p.term_sets.is_empty());
+        // The space is part of the pattern, so it must appear in the line.
+        assert!(p.score("usr x bin").is_some());
+        assert!(p.score("/usr/local/bin").is_none());
+    }
+
+    #[test]
+    fn smart_case_is_per_term() {
+        let p = Pattern::build("readme Cargo", false, true, Case::Smart);
+        assert!(!p.term_sets[0][0].case_sensitive);
+        assert!(p.term_sets[1][0].case_sensitive);
+        assert!(p.score("README / Cargo.toml").is_some());
+        assert!(p.score("README / cargo.toml").is_none());
+    }
+
+    #[test]
+    fn empty_query_matches_everything() {
+        let p = Pattern::build("", false, true, Case::Smart);
+        assert!(p.is_empty());
+        assert_eq!(p.score("anything"), Some(0));
+    }
 }
