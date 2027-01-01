@@ -1564,14 +1564,13 @@ pub fn run(
                 const INGEST_BUDGET: Duration = Duration::from_millis(8);
                 let ingest_started = Instant::now();
                 let mut ingest_end = st.lines.len();
-                for i in fzf_raw_done..st.lines.len() {
+                for (i, raw) in st.lines.iter().enumerate().skip(fzf_raw_done) {
                     // Check the clock every 4k lines — `Instant::now()` per line
                     // would cost more than the work it guards.
                     if i % 4096 == 0 && ingest_started.elapsed() >= INGEST_BUDGET {
                         ingest_end = i;
                         break;
                     }
-                    let raw = &st.lines[i];
                     // `--header-lines N`: the first N lines are a header, not
                     // candidates (fzf reads them off the same stream).
                     if i < fzf_look.header_lines {
