@@ -586,6 +586,25 @@ const DAYS: [&str; 7] = [
     "Saturday",
 ];
 
+/// `tz(zone)`: the instant in an IANA zone, as RFC 3339. `Local` is the
+/// machine's own zone and the empty name is UTC, as in Go's `LoadLocation`.
+pub fn in_zone(secs: f64, zone: &str) -> Result<String, String> {
+    const LAYOUT: &str = "2006-01-02T15:04:05Z07:00";
+    match zone {
+        "" | "UTC" => return Ok(format_go(secs, LAYOUT, true)),
+        "Local" => return Ok(format_go(secs, LAYOUT, false)),
+        _ => {}
+    }
+    let tz: chrono_tz::Tz = zone
+        .parse()
+        .map_err(|_| format!("could not load tz [{zone}]: unknown time zone {zone}"))?;
+    let at = chrono::DateTime::from_timestamp(secs as i64, 0)
+        .ok_or_else(|| format!("{secs} is out of range for a date"))?;
+    Ok(at
+        .with_timezone(&tz)
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
+}
+
 fn broken_down(secs: f64, utc: bool) -> libc::tm {
     let t = secs.trunc() as libc::time_t;
     let mut tm: libc::tm = unsafe { std::mem::zeroed() };

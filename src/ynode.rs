@@ -35,6 +35,7 @@
 //! alternative is a reference cycle through `Rc` for the whole document.
 
 use crate::jqlang::{JqVal, NumLit};
+use std::borrow::Cow;
 use std::rc::Rc;
 
 /// How a scalar (or collection) was written in the source.
@@ -122,8 +123,7 @@ pub struct NodeMeta {
     pub tag: Rc<str>,
     /// How the node was written.
     pub style: Style,
-    /// 1-based line, counted from the stream's first CONTENT line — a leading
-    /// comment block is not counted, which is what `yq` reports.
+    /// 1-based line in the stream.
     pub line_no: u32,
     /// 1-based column of the node's first character.
     pub col_no: u32,
@@ -390,11 +390,23 @@ pub fn kind_of(v: &JqVal) -> &'static str {
 #[derive(Debug, Clone, Copy)]
 pub struct Emit {
     pub indent: usize,
+    /// Inside a `[…]`/`{…}` collection, where `,` and the brackets are syntax
+    /// and a block scalar cannot be written.
+    pub flow: bool,
+}
+
+impl Emit {
+    pub fn with_indent(indent: usize) -> Self {
+        Emit {
+            indent,
+            flow: false,
+        }
+    }
 }
 
 impl Default for Emit {
     fn default() -> Self {
-        Emit { indent: 2 }
+        Emit::with_indent(2)
     }
 }
 
@@ -409,7 +421,15 @@ pub fn emit_docs(docs: &[JqVal], o: Emit) -> String {
         if i > 0 || d.meta().is_some_and(|m| m.explicit_doc) {
             out.push_str("---\n");
         }
-        out.push_str(&emit_doc(d, o));
+        // A document that is one string is its text, unquoted (`yq`'s
+        // `unwrapScalar`).
+        match d.bare() {
+            JqVal::Str(s) if !is_alias(d) => {
+                out.push_str(s);
+                out.push('\n');
+            }
+            _ => out.push_str(&emit_doc(d, o)),
+        }
     }
     out
 }
@@ -422,14 +442,22 @@ pub fn emit_doc(v: &JqVal, o: Emit) -> String {
         push_comment(&mut out, &m.head, 0);
     }
     match v.bare() {
-        JqVal::Obj(map) if !map.is_empty() && !is_flow(v) && !is_alias(v) => {
-            push_block_map(&mut out, entries(v, map), 0, o)
+        JqVal::Obj(_) | JqVal::Arr(_) if is_block(v) => {
+            let deco = decorations(v);
+            if !deco.is_empty() {
+                out.push_str(deco.trim_end());
+                out.push('\n');
+            }
+            push_block(&mut out, v, 0, o);
         }
-        JqVal::Arr(a) if !a.is_empty() && !is_flow(v) && !is_alias(v) => {
-            push_block_seq(&mut out, a, 0, o)
+        JqVal::Str(s) if writes_as_block(v, s) => {
+            push_string_block(&mut out, v, s, o.indent, o);
         }
         _ => {
             out.push_str(&inline(v, o));
+            if matches!(v.bare(), JqVal::Obj(_) | JqVal::Arr(_)) {
+                push_line_comment(&mut out, v);
+            }
             out.push('\n');
         }
     }
@@ -438,15 +466,65 @@ pub fn emit_doc(v: &JqVal, o: Emit) -> String {
     }
     // A foot comment at the END of the document has nothing after it, so the
     // blank `push_foot` always writes is trimmed back to the single newline every
-    // document ends with.
-    while out.ends_with("\n\n") {
+    // document ends with. Blank lines a closing `|+` block keeps are its value.
+    while out.ends_with("\n\n") && !ends_in_kept_lines(v) {
         out.pop();
     }
     out
 }
 
+/// Is the last thing in this node a block scalar whose trailing blank lines are
+/// part of its value?
+fn ends_in_kept_lines(v: &JqVal) -> bool {
+    if v.meta().is_some_and(|m| !m.foot.is_empty()) {
+        return false;
+    }
+    match v.bare() {
+        JqVal::Str(s) => writes_as_block(v, s) && (s.ends_with("\n\n") || &**s == "\n"),
+        JqVal::Arr(a) if is_block(v) => a.last().is_some_and(ends_in_kept_lines),
+        JqVal::Obj(m) if is_block(v) => entries(v, m)
+            .last()
+            .is_some_and(|(_, last)| ends_in_kept_lines(last)),
+        _ => false,
+    }
+}
+
 fn is_flow(v: &JqVal) -> bool {
     v.meta().is_some_and(|m| m.style == Style::Flow)
+}
+
+/// A collection written across lines.
+fn is_block(v: &JqVal) -> bool {
+    !is_flow(v)
+        && !is_alias(v)
+        && match v.bare() {
+            JqVal::Obj(m) => !m.is_empty(),
+            JqVal::Arr(a) => !a.is_empty(),
+            _ => false,
+        }
+}
+
+/// Emit a collection [`is_block`] accepts, at `ind`.
+fn push_block(out: &mut String, v: &JqVal, ind: usize, o: Emit) {
+    match v.bare() {
+        JqVal::Obj(m) => push_block_map(out, &entries(v, m), ind, o),
+        JqVal::Arr(a) => push_block_seq(out, a, ind, o),
+        _ => {}
+    }
+}
+
+/// Is this string written as a `|`/`>` block? One the source or the program
+/// styled so is; so is any unquoted string holding a line break, which a plain
+/// or single-quoted scalar would read back as a space.
+fn writes_as_block(v: &JqVal, s: &str) -> bool {
+    if is_alias(v) || needs_escapes(s) {
+        return false;
+    }
+    match v.meta().map_or(Style::Plain, |m| m.style) {
+        Style::Literal | Style::Folded => true,
+        Style::Single | Style::Double => false,
+        _ => s.contains('\n'),
+    }
 }
 
 fn is_alias(v: &JqVal) -> bool {
@@ -505,13 +583,59 @@ fn decorations(v: &JqVal) -> String {
     s
 }
 
-/// The entries the writer walks: the mapping as it was WRITTEN when a `<<` merge
-/// key was in it, and the value's own entries otherwise.
-fn entries<'a>(v: &'a JqVal, map: &'a [(Rc<str>, JqVal)]) -> &'a [(Rc<str>, JqVal)] {
-    match v.meta().and_then(|m| m.written.as_ref()) {
-        Some(w) => w.as_slice(),
-        None => map,
+/// The entries the writer walks: the mapping's own, or, when it was WRITTEN with
+/// a `<<` merge key, the written list brought up to date with the value. An
+/// explicit entry takes the value's current content, an entry that differs from
+/// what the merge supplies is written out (an explicit key wins over a merged
+/// one), and a deleted entry goes. Deleting an entry the merge supplies cannot be
+/// said while `<<` stands, so then the merge is written out in full.
+fn entries<'a>(v: &JqVal, map: &'a [(Rc<str>, JqVal)]) -> Cow<'a, [(Rc<str>, JqVal)]> {
+    let Some(written) = v.meta().and_then(|m| m.written.as_ref()) else {
+        return Cow::Borrowed(map);
+    };
+    let current = |k: &str| map.iter().find(|(n, _)| &**n == k);
+    let mut merged: Vec<(Rc<str>, JqVal)> = Vec::new();
+    for (_, src) in written.iter().filter(|(k, _)| &**k == "<<") {
+        let sources = match src.bare() {
+            JqVal::Arr(a) => a.to_vec(),
+            _ => vec![src.clone()],
+        };
+        for source in &sources {
+            if let JqVal::Obj(m) = source.bare() {
+                merged.extend(m.iter().cloned());
+            }
+        }
     }
+    if merged.iter().any(|(k, _)| current(k).is_none()) {
+        return Cow::Borrowed(map);
+    }
+    let mut out: Vec<(Rc<str>, JqVal)> = Vec::with_capacity(written.len());
+    for (k, old) in written.iter() {
+        if &**k == "<<" {
+            out.push((k.clone(), old.clone()));
+        } else if let Some(entry) = current(k) {
+            out.push(entry.clone());
+        }
+    }
+    for (k, val) in map {
+        let explicit = written.iter().any(|(w, _)| w == k);
+        let supplied = merged
+            .iter()
+            .find(|(m, _)| m == k)
+            .is_some_and(|(_, m)| crate::jqlang::cmp_vals(m, val).is_eq());
+        if !explicit && !supplied {
+            out.push((k.clone(), val.clone()));
+        }
+    }
+    Cow::Owned(out)
+}
+
+/// The key node a value carries, when it is still the value OF that key: a value
+/// stored under another name leaves its old key's comments behind.
+fn key_node(k: &str, v: &JqVal) -> Option<Rc<JqVal>> {
+    v.meta()
+        .and_then(|m| m.key.clone())
+        .filter(|n| crate::jqlang::render_raw(n) == k)
 }
 
 /// Emit a block mapping at `ind`. Each entry is `head comment`, the `key: value`
@@ -520,7 +644,7 @@ fn entries<'a>(v: &'a JqVal, map: &'a [(Rc<str>, JqVal)]) -> &'a [(Rc<str>, JqVa
 /// foot rather than the next entry's head.
 fn push_block_map(out: &mut String, map: &[(Rc<str>, JqVal)], ind: usize, o: Emit) {
     for (k, v) in map.iter() {
-        let key_node = v.meta().and_then(|m| m.key.clone());
+        let key_node = key_node(k, v);
         let km = key_node.as_deref().and_then(JqVal::meta);
         let head: Rc<str> = km.map_or(Rc::from(""), |m| m.head.clone());
         // The reader puts an entry's foot on its KEY node, but `.a |= (foot_comment
@@ -532,9 +656,9 @@ fn push_block_map(out: &mut String, map: &[(Rc<str>, JqVal)], ind: usize, o: Emi
         };
         push_comment(out, &head, ind);
         pad(out, ind);
-        out.push_str(&scalar_key(k, key_node.as_deref()));
+        out.push_str(&scalar_key(k, key_node.as_deref(), o));
         out.push(':');
-        push_value(out, v, ind, o);
+        push_value(out, v, km.map(|m| &*m.line).unwrap_or_default(), ind, o);
         push_foot(out, &foot, ind);
     }
 }
@@ -583,24 +707,31 @@ fn push_block_seq(out: &mut String, items: &[JqVal], ind: usize, o: Emit) {
             out.push('\n');
         }
         match item.bare() {
-            JqVal::Obj(map) if !map.is_empty() && !is_flow(item) && !is_alias(item) => {
+            JqVal::Obj(_) | JqVal::Arr(_) if is_block(item) => {
                 let mut body = String::new();
-                push_block_map(&mut body, entries(item, map), ind + o.indent, o);
+                push_block(&mut body, item, ind + o.indent, o);
+                let deco = decorations(item);
                 if marker {
                     // The head was already written on the marker line above.
                     out.push_str(strip_leading_comment(&body));
+                } else if !deco.is_empty() {
+                    // `- &a k: 1` would anchor the KEY, so the collection's own
+                    // anchor and tag end the marker line.
+                    out.push(' ');
+                    out.push_str(deco.trim_end());
+                    out.push('\n');
+                    out.push_str(&body);
                 } else {
                     out.push(' ');
-                    out.push_str(&decorations(item));
-                    // The mapping's FIRST line shares the `- ` the caller just
+                    // The collection's FIRST line shares the `- ` the caller just
                     // wrote, so its indent is dropped; every later line keeps the
-                    // indent that lines it up under the first key.
+                    // indent that lines it up under the first entry.
                     out.push_str(body.trim_start_matches(' '));
                 }
             }
-            JqVal::Arr(a) if !a.is_empty() && !is_flow(item) && !is_alias(item) => {
-                out.push('\n');
-                push_block_seq(out, a, ind + o.indent, o);
+            JqVal::Str(s) if writes_as_block(item, s) => {
+                out.push(' ');
+                push_string_block(out, item, s, ind + o.indent, o);
             }
             _ => {
                 out.push(' ');
@@ -616,9 +747,17 @@ fn push_block_seq(out: &mut String, items: &[JqVal], ind: usize, o: Emit) {
 }
 
 /// Write the value half of `key: …`, choosing between an inline scalar, a block
-/// scalar and a nested collection.
-fn push_value(out: &mut String, v: &JqVal, ind: usize, o: Emit) {
-    let style = v.meta().map_or(Style::Plain, |m| m.style);
+/// scalar and a nested collection. `key_note` is the comment beside the key, as
+/// in `a: # note`.
+fn push_value(out: &mut String, v: &JqVal, key_note: &str, ind: usize, o: Emit) {
+    let note = |out: &mut String| {
+        if !key_note.is_empty() && v.meta().is_none_or(|m| m.line.is_empty()) {
+            out.push_str(" # ");
+            out.push_str(key_note);
+        } else {
+            push_line_comment(out, v);
+        }
+    };
     // A head comment on the VALUE node of a mapping entry, which is what
     // `.a head_comment = "x"` sets. The reader never produces one — it files an
     // entry's head on the KEY — so this is the assignment's shape, and `yq`
@@ -627,43 +766,20 @@ fn push_value(out: &mut String, v: &JqVal, ind: usize, o: Emit) {
     // begins", and both are measured.
     let head: Rc<str> = v.meta().map_or(Rc::from(""), |m| m.head.clone());
     match v.bare() {
-        JqVal::Obj(map) if !map.is_empty() && !is_flow(v) && !is_alias(v) => {
+        JqVal::Obj(_) | JqVal::Arr(_) if is_block(v) => {
             let deco = decorations(v);
             if !deco.is_empty() {
                 out.push(' ');
                 out.push_str(deco.trim_end());
             }
-            push_line_comment(out, v);
+            note(out);
             out.push('\n');
             push_comment(out, &head, ind + o.indent);
-            push_block_map(out, entries(v, map), ind + o.indent, o);
+            push_block(out, v, ind + o.indent, o);
         }
-        JqVal::Arr(a) if !a.is_empty() && !is_flow(v) && !is_alias(v) => {
-            let deco = decorations(v);
-            if !deco.is_empty() {
-                out.push(' ');
-                out.push_str(deco.trim_end());
-            }
-            push_line_comment(out, v);
-            out.push('\n');
-            push_comment(out, &head, ind + o.indent);
-            push_block_seq(out, a, ind + o.indent, o);
-        }
-        JqVal::Str(s) if style.is_block_scalar() && !is_alias(v) => {
+        JqVal::Str(s) if writes_as_block(v, s) => {
             out.push(' ');
-            out.push_str(&decorations(v));
-            // A folded block's SOURCE body, where the reader kept one: the value
-            // has already lost the line breaks folding replaced. The CHOMPING
-            // indicator still comes from the value — it is the value's trailing
-            // newlines that `-`/`+` encode, not the body's.
-            let raw = v
-                .meta()
-                .map(|m| m.raw.to_string())
-                .filter(|r| !r.is_empty());
-            // A block scalar's trailing comment belongs on the INDICATOR line,
-            // which is the line the reader took it from.
-            let note = v.meta().map_or(Rc::from(""), |m| m.line.clone());
-            push_block_scalar(out, s, raw.as_deref(), style, &note, ind + o.indent);
+            push_string_block(out, v, s, ind + o.indent, o);
             push_comment(out, &head, ind);
         }
         _ => {
@@ -672,11 +788,35 @@ fn push_value(out: &mut String, v: &JqVal, ind: usize, o: Emit) {
                 out.push(' ');
                 out.push_str(&text);
             }
-            push_line_comment(out, v);
+            note(out);
             out.push('\n');
             push_comment(out, &head, ind);
         }
     }
+}
+
+/// Write a string [`writes_as_block`] accepts, from its `|`/`>` indicator on.
+fn push_string_block(out: &mut String, v: &JqVal, s: &str, ind: usize, o: Emit) {
+    out.push_str(&decorations(v));
+    // A folded block's SOURCE body, where the reader kept one: the value has
+    // already lost the line breaks folding replaced. The CHOMPING indicator still
+    // comes from the value — it is the value's trailing newlines that `-`/`+`
+    // encode, not the body's.
+    let folded = v.meta().is_some_and(|m| m.style == Style::Folded);
+    let raw = v
+        .meta()
+        .map(|m| &*m.raw)
+        .filter(|r| folded && !r.is_empty());
+    // Folding would turn a computed string's line breaks into spaces.
+    let style = if folded && (raw.is_some() || !s.trim_end_matches('\n').contains('\n')) {
+        Style::Folded
+    } else {
+        Style::Literal
+    };
+    // A block scalar's trailing comment belongs on the INDICATOR line, which is
+    // the line the reader took it from.
+    let note = v.meta().map_or("", |m| &*m.line);
+    push_block_scalar(out, s, raw, style, note, ind, o.indent);
 }
 
 fn push_line_comment(out: &mut String, v: &JqVal) {
@@ -689,7 +829,8 @@ fn push_line_comment(out: &mut String, v: &JqVal) {
 }
 
 /// `|` / `>` with the body indented, plus the chomping indicator the text needs:
-/// `-` when it does not end in a newline, `+` when it ends in more than one.
+/// `-` when it does not end in a newline, `+` when it ends in more than one or
+/// holds nothing else. A body opening with a space also needs its indent stated.
 fn push_block_scalar(
     out: &mut String,
     s: &str,
@@ -697,12 +838,17 @@ fn push_block_scalar(
     style: Style,
     note: &str,
     ind: usize,
+    step: usize,
 ) {
     out.push(if style == Style::Literal { '|' } else { '>' });
-    let trailing = s.len() - s.trim_end_matches('\n').len();
+    let text = s.trim_end_matches('\n');
+    let trailing = s.len() - text.len();
+    if text.trim_start_matches('\n').starts_with(' ') {
+        out.push_str(&step.to_string());
+    }
     match trailing {
         0 => out.push('-'),
-        1 => {}
+        1 if !text.is_empty() => {}
         _ => out.push('+'),
     }
     if !note.is_empty() {
@@ -720,15 +866,18 @@ fn push_block_scalar(
     // indent applied — otherwise re-emitting at the same depth doubles it.
     let body = raw.unwrap_or(body);
     let lines: Vec<&str> = body.trim_end_matches('\n').split('\n').collect();
-    let strip = lines
-        .iter()
-        .skip(1)
-        .filter(|l| !l.trim().is_empty())
-        .map(|l| l.len() - l.trim_start_matches(' ').len())
-        .min()
-        .unwrap_or(0);
+    let strip = match raw {
+        Some(_) => lines
+            .iter()
+            .skip(1)
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| l.len() - l.trim_start_matches(' ').len())
+            .min()
+            .unwrap_or(0),
+        None => 0,
+    };
     for (i, line) in lines.iter().enumerate() {
-        if line.trim().is_empty() {
+        if line.is_empty() || (raw.is_some() && line.trim().is_empty()) {
             out.push('\n');
             continue;
         }
@@ -752,7 +901,7 @@ fn pad(out: &mut String, n: usize) {
 }
 
 /// A mapping KEY, quoted only when it has to be.
-fn scalar_key(k: &str, node: Option<&JqVal>) -> String {
+fn scalar_key(k: &str, node: Option<&JqVal>, o: Emit) -> String {
     let style = node.and_then(JqVal::meta).map_or(Style::Plain, |m| m.style);
     let deco = node.map(decorations).unwrap_or_default();
     // A KEY is quoted only when the SYNTAX needs it. The type rule that applies
@@ -760,17 +909,22 @@ fn scalar_key(k: &str, node: Option<&JqVal>) -> String {
     // a mapping key is read as a key whatever it looks like, and quoting it would
     // not round-trip.
     let body = match style {
-        Style::Plain | Style::Block if !needs_single_quote(k) && !k.is_empty() => k.to_string(),
-        _ => quote_scalar(k, style),
+        Style::Plain | Style::Block
+            if !k.is_empty()
+                && !needs_single_quote(k)
+                && !needs_escapes(k)
+                && !(o.flow && has_flow_syntax(k)) =>
+        {
+            k.to_string()
+        }
+        _ => quote_in(k, style, o),
     };
     format!("{deco}{body}")
 }
 
 /// Render a node on ONE line: a scalar, an alias, or a flow collection.
 fn inline(v: &JqVal, o: Emit) -> String {
-    // `o` rides along unused by the scalar arms; a flow collection needs it for
-    // its children, which is why it is threaded rather than dropped.
-    let _ = o;
+    let inner = Emit { flow: true, ..o };
     if let Some(m) = v.meta() {
         if !m.alias.is_empty() {
             return format!("*{}", m.alias);
@@ -779,41 +933,57 @@ fn inline(v: &JqVal, o: Emit) -> String {
     let deco = decorations(v);
     let style = v.meta().map_or(Style::Plain, |m| m.style);
     // A scalar whose source text the reader kept (`0x10`, `007`) is written back
-    // as it was written.
-    if let Some(m) = v.meta() {
-        if !m.raw.is_empty() {
-            return format!("{deco}{}", m.raw);
-        }
+    // as it was written. A folded block's body is not that: inside a flow
+    // collection the value is written instead.
+    let raw = v
+        .meta()
+        .map(|m| &m.raw)
+        .filter(|r| !r.is_empty() && !style.is_block_scalar());
+    let quoted = matches!(style, Style::Single | Style::Double);
+    // A styled scalar is quoted whatever its type, as `.. style = "double"` asks.
+    let scalar = |text: &str| match quoted {
+        true => quote_scalar(text, style),
+        false => text.to_string(),
+    };
+    if let Some(raw) = raw.filter(|r| !(o.flow && has_flow_syntax(r))) {
+        return format!("{deco}{}", scalar(raw));
     }
     let body = match v.bare() {
         // `key:` with nothing after it round-trips as nothing; a node written
         // `null` or `~` keeps the spelling it was written with (`raw` above).
-        JqVal::Null if v.meta().is_some_and(|m| m.blank) && deco.is_empty() => {
-            return String::new()
-        }
-        JqVal::Null => "null".to_string(),
-        JqVal::Bool(b) => b.to_string(),
+        JqVal::Null if v.meta().is_some_and(|m| m.blank) && deco.is_empty() => return scalar(""),
+        JqVal::Null => scalar("null"),
+        JqVal::Bool(b) => scalar(if *b { "true" } else { "false" }),
         JqVal::Num(n, lit) => match lit {
-            NumLit::Text(t) => t.to_string(),
-            _ => crate::jqlang::fmt_num(*n),
+            NumLit::Text(t) => scalar(t),
+            _ => scalar(&crate::jqlang::fmt_num(*n)),
         },
         // `!!str 123` needs no quotes — the tag is what makes it a string, and
         // quoting it as well is not what the file said.
-        JqVal::Str(s) if !deco.is_empty() && style == Style::Plain => s.to_string(),
-        JqVal::Str(s) => quote_scalar(s, style),
+        JqVal::Str(s)
+            if v.meta().is_some_and(|m| !m.tag.is_empty())
+                && style == Style::Plain
+                && !s.is_empty()
+                && !needs_single_quote(s)
+                && !needs_escapes(s)
+                && !(o.flow && has_flow_syntax(s)) =>
+        {
+            s.to_string()
+        }
+        JqVal::Str(s) => quote_in(s, style, o),
         JqVal::Arr(a) => {
-            let parts: Vec<String> = a.iter().map(|e| inline(e, o)).collect();
+            let parts: Vec<String> = a.iter().map(|e| inline(e, inner)).collect();
             format!("[{}]", parts.join(", "))
         }
         JqVal::Obj(m) => {
             if m.is_empty() {
                 "{}".to_string()
             } else {
-                let parts: Vec<String> = m
+                let parts: Vec<String> = entries(v, m)
                     .iter()
                     .map(|(k, val)| {
-                        let kn = val.meta().and_then(|mm| mm.key.clone());
-                        format!("{}: {}", scalar_key(k, kn.as_deref()), inline(val, o))
+                        let key = scalar_key(k, key_node(k, val).as_deref(), inner);
+                        format!("{key}: {}", inline(val, inner))
                     })
                     .collect();
                 format!("{{{}}}", parts.join(", "))
@@ -835,6 +1005,11 @@ fn inline(v: &JqVal, o: Emit) -> String {
 /// Everything else is written plain, which is why `yes`, `no` and `a b` come
 /// back unquoted where a naive "quote if in doubt" writer would not round-trip.
 pub fn quote_scalar(s: &str, style: Style) -> String {
+    // Only double quotes can hold a line break on one line, or a control
+    // character at all.
+    if s.contains('\n') || needs_escapes(s) {
+        return double_quote(s);
+    }
     match style {
         Style::Single => format!("'{}'", s.replace('\'', "''")),
         Style::Double => double_quote(s),
@@ -850,30 +1025,56 @@ pub fn quote_scalar(s: &str, style: Style) -> String {
     }
 }
 
+/// [`quote_scalar`] where the text will stand: inside a flow collection the
+/// flow's own punctuation needs quoting too.
+fn quote_in(s: &str, style: Style, o: Emit) -> String {
+    let bare = !matches!(style, Style::Single | Style::Double);
+    let style = if o.flow && bare && has_flow_syntax(s) && !reparses_as_non_string(s) {
+        Style::Single
+    } else {
+        style
+    };
+    quote_scalar(s, style)
+}
+
+fn has_flow_syntax(s: &str) -> bool {
+    s.contains([',', '[', ']', '{', '}', '?'])
+}
+
+/// A tab or a character YAML cannot print: written as an escape, which only
+/// double quotes have. A tab or carriage return aside, a block scalar could not
+/// carry these either.
+fn needs_escapes(s: &str) -> bool {
+    let breaks = s.contains('\n');
+    s.chars().any(|c| match c {
+        '\n' => false,
+        '\t' => !breaks,
+        '\u{feff}' | '\u{2028}' | '\u{2029}' => true,
+        c => c.is_control(),
+    })
+}
+
 /// Would writing this text plain change what it reads back as, or break the
 /// syntax around it? The two quoting tests as one question, for the reader's
 /// fast path.
 pub fn needs_quoting(s: &str) -> bool {
-    s.is_empty() || reparses_as_non_string(s) || needs_single_quote(s)
+    s.is_empty() || reparses_as_non_string(s) || needs_single_quote(s) || needs_escapes(s)
 }
 
 /// Would this text, written plain, come back as something other than a string?
+/// The reader's own resolver decides, plus the spellings `yq` resolves and arb
+/// reads as text: a timestamp, a `0b` integer and the merge key.
 fn reparses_as_non_string(s: &str) -> bool {
-    if matches!(s, "null" | "Null" | "NULL" | "~") {
-        return true;
+    if !s.starts_with(|c: char| c.is_ascii_digit() || "+-.~nNtTfF<".contains(c)) {
+        return false;
     }
-    if matches!(s, "true" | "True" | "TRUE" | "false" | "False" | "FALSE") {
-        return true;
-    }
-    if matches!(s, ".inf" | "-.inf" | ".nan" | ".Inf" | ".NaN") {
-        return true;
-    }
-    let body = s.strip_prefix(['-', '+']).unwrap_or(s);
-    !body.is_empty()
-        && body
-            .chars()
-            .all(|c| c.is_ascii_digit() || matches!(c, '.' | 'e' | 'E' | '+' | '-' | 'x' | 'o'))
-        && body.chars().any(|c| c.is_ascii_digit())
+    let digits = s.strip_prefix(['-', '+']).unwrap_or(s);
+    s == "<<"
+        || is_timestamp(s)
+        || digits
+            .strip_prefix("0b")
+            .is_some_and(|b| !b.is_empty() && b.bytes().all(|c| matches!(c, b'0' | b'1' | b'_')))
+        || !matches!(crate::yaml::plain(s), JqVal::Str(_))
 }
 
 /// Would this text, written plain, break the surrounding syntax?
@@ -906,7 +1107,7 @@ fn needs_single_quote(s: &str) -> bool {
     if s == "-" || s == "?" || s == ":" {
         return true;
     }
-    if s.ends_with(' ') || s.contains('\n') || s.contains('\t') {
+    if s.ends_with(' ') || s.starts_with("---") || s.starts_with("...") {
         return true;
     }
     // A `: ` or a ` #` inside the text would be read as a mapping separator or a
@@ -924,7 +1125,8 @@ fn double_quote(s: &str) -> String {
             '\n' => out.push_str("\\n"),
             '\t' => out.push_str("\\t"),
             '\r' => out.push_str("\\r"),
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\x{:02x}", c as u32)),
+            '\u{feff}' | '\u{2028}' | '\u{2029}' => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c if c.is_control() => out.push_str(&format!("\\x{:02x}", c as u32)),
             c => out.push(c),
         }
     }

@@ -146,7 +146,8 @@ A result with no finite value follows jq as well: an infinity CLAMPS to ±DBL_MA
 (`1e308 * 2` -> `1.7976931348623157e+308`) and a NaN prints as `null`
 (`1e308 * 2 * 0`). Neither has a spelling in JSON.
 
-One deliberate difference from jq remains:
+One deliberate difference from jq remains, in arb's own expressions (`map x * 1`);
+a jq program keeps the literal as jq does (§8):
 
 - **There is no literal preservation.** A number jq never computes on is held as
   a DECIMAL rather than a double and reprinted from that, so `.n` on
@@ -174,14 +175,10 @@ For arb's own expressions (`map x % 3`) the remainder is the settled rule: every
 value here is an f64, and truncating the operands would be the one place the
 language stopped believing that.
 
-What is NOT settled is the jq context. `%` also reaches the jq front-end — a
-leading `.` routes the whole body there — and lowers to the same fusevm op, so
-`out { in.json; .n % 3 }` on `{"n":5.5}` answers `2.5` where jq answers `2`. That
-front-end promises jq's answers, and arb already settles this exact kind of
-collision by CONTEXT rather than by picking one meaning globally: `flatten` and
-`to_entries` answer as jq while the native `entries` keeps its line-per-key
-shape, under distinct spellings. Whether `%` should join them is open;
-`scripts/jq_parity.sh` probes it so the difference is reported either way.
+The jq context is the other reading: a jq program truncates as jq does, so
+`out { in.json; .n % 3 }` on `{"n":5.5}` answers `2`. The collision is settled by
+CONTEXT, as `to_entries` (jq's array) and the native `entries` (a line per key)
+are.
 
 ## 7. Pipe & sources
 
@@ -438,6 +435,16 @@ answers 0 for `<table><tr>…` and 1 when `<tbody>` is written. Both are hidden
 from the data model AND from the serialization, so `//*`, `//node()` and every
 positional predicate over them agree with the reference.
 
+**`in.xml` is read as XML.** `in.html` and plain `in` parse markup with the HTML
+algorithm; `in.xml` uses arb's own XML 1.0 + Namespaces reader (`src/xmldoc.rs`),
+so names keep their case, `<Empty/>` is empty, a processing instruction is one,
+`namespace::`, `namespace-uri()` and prefixed names answer, and an unprefixed name
+test selects only names in no namespace. Malformed XML is refused with libxml2's
+wording and its line, rather than repaired. Three things differ from `xmllint`:
+several top-level elements are accepted, a CDATA section is part of the text node
+around it, and no prefix can be bound from the command line, so a prefixed name
+test resolves against the document's own declarations.
+
 **Two stated boundaries, neither silent.** At arb's COMMAND position an
 expression must carry a character only XPath uses (`/`, `@`, `::`, `(`, `[`,
 `|`): a bare NCName is a legal relative location path, so `bogus` would parse as
@@ -542,6 +549,20 @@ The other two spellings the docs used to list here are ACCEPTED now: `.a anchor 
 leaves empty, so claiming them cost the jq leg nothing. arb takes yq's spelling
 and its own for both.
 
+yq spellings with no arb form: the merge flags on `*` (`*+`, `*d`, `*n`), `any_c`,
+`all_c`, `filter`, `array_to_map`, the `...` recursion, `.a*` key globs, `@yaml`,
+`@props`, and duration arithmetic inside `with_dtf`. Where jq and yq define one
+spelling differently (`type`, `keys` order, `%` on fractions, `@uri`, `sub(a, b)`),
+arb answers as jq.
+
+An edit keeps what it does not name: assigning over a node keeps its comments, key,
+anchor, custom tag and, while the type is unchanged, its quoting. A mapping written
+with `<<` keeps the merge key and gains the edited entries explicitly; deleting an
+entry the merge supplies writes the merge out. yq instead edits the ANCHORED
+mapping when a merged entry is assigned (`.d.x = 9` changes `base.x`), which arb's
+value model does not do. A comment inside a flow collection that spans lines is
+dropped, because arb writes the collection on one line.
+
 One behaviour still differs by construction: a node's `path`/`key`/`parent` are
 recorded at READ time, so a node relocated by `map`/`pick`/`+` reports where it
 was read from, where yq's real parent pointers would follow it. Closing that means
@@ -586,7 +607,9 @@ double is `0.0` carrying the literal's sign, so `-1e-400 * 0` is `-0`.
 Names resolve at COMPILE time, as jq's do. A word that is neither an arb verb nor
 a jq builtin is still arb's `unknown verb`, not a jq runtime failure — a typo'd
 arb verb is far likelier than a jq program, and that diagnostic is what points at
-the real mistake.
+the real mistake. Anything longer reports the jq compiler's reason (`foo(1)` over
+`in.json` is `foo/1 is not defined`), and over JSON values no program is tried as
+an XPath.
 
 Supported xpath: **XPath 1.0**, as a real engine rather than a subset — all 13
 axes, the four node tests plus name and `*` wildcard tests, predicates with

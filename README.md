@@ -662,6 +662,16 @@ has them. Both are hidden from the data model, and from the serialization, so
 `//*`, `//node()` and every positional predicate over them agree with the
 reference.
 
+*`in.xml` is read as XML.* `in.html` and plain `in` parse markup with the HTML
+algorithm; `in.xml` uses arb's own XML 1.0 + Namespaces reader (`src/xmldoc.rs`),
+so names keep their case, `<Empty/>` is empty, a processing instruction is one,
+`namespace::`, `namespace-uri()` and prefixed names answer, and an unprefixed name
+test selects only names in no namespace. Malformed XML is refused with libxml2's
+wording and its line, rather than repaired. Three things differ from `xmllint`:
+several top-level elements are accepted, a CDATA section is part of the text node
+around it, and no prefix can be bound from the command line, so a prefixed name
+test resolves against the document's own declarations.
+
 *CSS.* `sel` hands the selector to `scraper`. Both gaps this section used to
 list are closed and probed. A `Selector::parse` failure is now a **hard error at
 build time** naming the selector, where it used to map to "no matches" — so a
@@ -754,6 +764,20 @@ The other two spellings the docs used to list here are ACCEPTED now: `.a anchor 
 "x"` and `.[] as $item ireduce (0; . + $item)` both occupy grammar positions jq
 leaves empty, so claiming them cost the jq leg nothing. arb takes yq's spelling
 and its own for both.
+
+yq spellings with no arb form: the merge flags on `*` (`*+`, `*d`, `*n`), `any_c`,
+`all_c`, `filter`, `array_to_map`, the `...` recursion, `.a*` key globs, `@yaml`,
+`@props`, and duration arithmetic inside `with_dtf`. Where jq and yq define one
+spelling differently (`type`, `keys` order, `%` on fractions, `@uri`, `sub(a, b)`),
+arb answers as jq.
+
+An edit keeps what it does not name: assigning over a node keeps its comments, key,
+anchor, custom tag and, while the type is unchanged, its quoting. A mapping written
+with `<<` keeps the merge key and gains the edited entries explicitly; deleting an
+entry the merge supplies writes the merge out. yq instead edits the ANCHORED
+mapping when a merged entry is assigned (`.d.x = 9` changes `base.x`), which arb's
+value model does not do. A comment inside a flow collection that spans lines is
+dropped, because arb writes the collection on one line.
 
 One behaviour still differs by construction: a node's `path`/`key`/`parent` are
 recorded at READ time, so a node relocated by `map`/`pick`/`+` reports where it

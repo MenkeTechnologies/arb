@@ -2128,6 +2128,14 @@ impl Parser {
                         break;
                     }
                 }
+                // yq spells a variable's name bare: `env(HOME)`.
+                if let ("env" | "strenv", [arg]) = (name, args.as_mut_slice()) {
+                    if let Filter::Call(var, none) = &**arg {
+                        if none.is_empty() {
+                            *arg = Rc::new(Filter::Lit(JqVal::Str(var.clone())));
+                        }
+                    }
+                }
                 Ok(Filter::Call(Rc::from(name), args))
             }
         }
@@ -3024,6 +3032,12 @@ fn binop(op: BinOp, a: &JqVal, b: &JqVal) -> R<JqVal> {
     // Arithmetic and comparison are about VALUES. `1 # a` + `2 # b` is 3, and
     // the result carries no comment because it is a new value, not either node —
     // which is also what yq answers.
+    // Merging mappings is the exception: the left one is EDITED, so it stays the
+    // node it was.
+    if let (BinOp::Mul, JqVal::Node(_), JqVal::Obj(_), JqVal::Obj(_)) = (op, a, a.bare(), b.bare())
+    {
+        return Ok(deep_merge(a, b));
+    }
     let (a, b) = (a.bare(), b.bare());
     match op {
         BinOp::Eq => return Ok(JqVal::Bool(eq_vals(a, b))),
@@ -3157,9 +3171,13 @@ fn deep_merge(a: &JqVal, b: &JqVal) -> JqVal {
                     None => v.push((k.clone(), bv.clone())),
                 }
             }
-            JqVal::Obj(Rc::new(v))
+            let merged = JqVal::Obj(Rc::new(v));
+            match a.meta() {
+                Some(m) => JqVal::wrap(merged, m.clone()),
+                None => merged,
+            }
         }
-        _ => b.clone(),
+        _ => assigned(a, b.clone()),
     }
 }
 
@@ -4803,6 +4821,43 @@ fn modify_literal(literal: Option<&JqVal>, output: usize, path: &[JqVal], v: JqV
     set_path(&base, &at, v)
 }
 
+/// A value stored over a YAML node, as yq's `UpdateFrom` stores it: the node
+/// keeps its place, key, anchor and custom tag, the comments the new value does
+/// not bring, and its style while the type is unchanged. A node that was itself
+/// edited in place (`.a |= (line_comment = "")`) already says what it should.
+fn assigned(old: &JqVal, new: JqVal) -> JqVal {
+    let Some(was) = old.meta() else { return new };
+    let now = new.meta().cloned().unwrap_or_default();
+    if now.line_no != 0 && (now.line_no, now.col_no, now.doc) == (was.line_no, was.col_no, was.doc)
+    {
+        return new;
+    }
+    let keep = |new: &Rc<str>, old: &Rc<str>| if new.is_empty() { old } else { new }.clone();
+    let same_type = crate::ynode::implicit_tag(old) == crate::ynode::implicit_tag(&new);
+    let styled = !matches!(
+        was.style,
+        crate::ynode::Style::Plain | crate::ynode::Style::Block
+    );
+    let custom_tag = was.tag.starts_with('!') && !was.tag.starts_with("!!");
+    let meta = crate::ynode::NodeMeta {
+        head: keep(&now.head, &was.head),
+        line: keep(&now.line, &was.line),
+        foot: keep(&now.foot, &was.foot),
+        tag: if custom_tag { &was.tag } else { &now.tag }.clone(),
+        style: if same_type && styled {
+            was.style
+        } else {
+            now.style
+        },
+        alias: now.alias,
+        raw: now.raw,
+        blank: now.blank,
+        written: now.written,
+        ..was.clone()
+    };
+    JqVal::wrap(new, meta)
+}
+
 fn eval_assign(
     it: &Interp,
     op: AssignOp,
@@ -4893,7 +4948,7 @@ fn eval_assign(
             match eval(it, rhs, &old, env, &mut |v| {
                 outputs += 1;
                 if literal.is_none() && outputs == 1 {
-                    stored = Some(set_path(&cur, &p, v)?);
+                    stored = Some(set_path(&cur, &p, assigned(&old, v))?);
                 } else {
                     state = Some(modify_literal(literal.as_ref(), outputs, &p, v)?);
                 }
@@ -4955,6 +5010,9 @@ fn eval_assign(
                 it.next_label();
             }
             let newv = match op {
+                AssignOp::Set if matches!(cur, JqVal::Node(_)) => {
+                    assigned(&get_path(&cur, &p)?, rv.clone())
+                }
                 AssignOp::Set => rv.clone(),
                 AssignOp::Alt => {
                     let old = get_path(&cur, &p)?;
@@ -4974,7 +5032,7 @@ fn eval_assign(
                         AssignOp::Mod => BinOp::Mod,
                         _ => unreachable!("Set/Alt/Update handled above"),
                     };
-                    binop(bop, &old, &rv)?
+                    assigned(&old, binop(bop, &old, &rv)?)
                 }
             };
             cur = set_path(&cur, &p, newv)?;
@@ -5213,6 +5271,11 @@ fn builtin(
     // builtin whose answer is about the VALUE, so it runs against the unboxed
     // one — that is what keeps a commented YAML scalar behaving in `sort`,
     // `tostring` and `+` exactly as the same scalar read from JSON does.
+    // `del` leaves the rest of a YAML document as it was, comments included.
+    if name == "delpaths" && args.len() == 1 && matches!(input, JqVal::Node(_)) {
+        let p = one(it, &args[0], input, env)?;
+        return out(delpaths_value(input, &p)?);
+    }
     if is_yq_builtin(name, args.len()) {
         return yq_builtin(it, name, args, input, env, out);
     }
@@ -7390,10 +7453,18 @@ fn set_meta(node: &JqVal, name: &str, val: &JqVal) -> JqVal {
             return JqVal::wrap(v, meta);
         }
     }
+    let is_string = matches!(node.bare(), JqVal::Str(_));
     node.with_meta(|m| match name {
         "anchor" => m.anchor = text.clone(),
         "tag" => m.tag = text.clone(),
-        "style" => m.style = crate::ynode::Style::parse(&text),
+        "style" => {
+            m.style = crate::ynode::Style::parse(&text);
+            // A string's source text is spelled for the style it was read in,
+            // unless it is the value itself.
+            if is_string && *m.raw != *render_raw(node) {
+                m.raw = crate::ynode::empty_str();
+            }
+        }
         "head_comment" | "headComment" => m.head = text.clone(),
         "line_comment" | "lineComment" => m.line = text.clone(),
         "foot_comment" | "footComment" => m.foot = text.clone(),
@@ -7476,7 +7547,7 @@ fn yq_builtin(
         })),
         ("style", 0) => out(JqVal::str(meta.style.name())),
         ("kind", 0) => out(JqVal::str(crate::ynode::kind_of(input))),
-        ("line", 0) => out(JqVal::num(meta.line_no.max(1) as f64)),
+        ("line", 0) => out(JqVal::num(meta.line_no as f64)),
         ("column", 0) => out(JqVal::num(meta.col_no.max(1) as f64)),
         ("head_comment", 0) | ("headComment", 0) => out(JqVal::Str(meta.head)),
         ("line_comment", 0) | ("lineComment", 0) => out(JqVal::Str(meta.line)),
@@ -7492,9 +7563,8 @@ fn yq_builtin(
         }
         ("key", 0) => out(match &meta.key {
             Some(k) => (**k).clone(),
-            // A node with no key (a document root, a sequence item) has none;
-            // yq answers null there too.
-            None => JqVal::Null,
+            // A sequence item's key is its index; a document root has none.
+            None => meta.path.last().cloned().unwrap_or(JqVal::Null),
         }),
         ("is_key", 0) => out(JqVal::Bool(meta.is_key)),
         ("path", 0) => out(JqVal::arr(meta.path.as_ref().clone())),
@@ -7570,9 +7640,7 @@ fn yq_builtin(
             let n = one(it, &args[0], input, env)?.as_f64().unwrap_or(2.0);
             out(JqVal::str(crate::ynode::emit_doc(
                 input,
-                crate::ynode::Emit {
-                    indent: n.max(0.0) as usize,
-                },
+                crate::ynode::Emit::with_indent(n.max(0.0) as usize),
             )))
         }
         ("from_yaml", 0) => {
@@ -7653,16 +7721,11 @@ fn yq_builtin(
         }
         ("to_unix", 0) => out(JqVal::num(to_unix_secs(input)?)),
         ("tz", 1) => {
-            // Only UTC is a zone this build can resolve without a tzdata
-            // dependency; any other name is answered in UTC and says so.
             let zone = str_arg(0)?;
             let secs = to_unix_secs(input)?;
-            let utc = matches!(&*zone, "UTC" | "utc" | "Z" | "GMT" | "");
-            out(JqVal::str(crate::yqfmt::format_go(
-                secs,
-                "2006-01-02T15:04:05Z07:00",
-                utc,
-            )))
+            out(JqVal::str(
+                crate::yqfmt::in_zone(secs, &zone).map_err(JqErr::msg)?,
+            ))
         }
         // `with_dtf(layout; f)` runs `f` with `layout` as the date format. arb
         // has no dynamically scoped format, so the layout is applied to `f`'s
@@ -7848,6 +7911,8 @@ fn explode_node(v: &JqVal) -> JqVal {
             let mut m = m.clone();
             m.anchor = Rc::from("");
             m.alias = Rc::from("");
+            // `<<: *name` is an alias too: the merged entries are the mapping.
+            m.written = None;
             JqVal::wrap(stripped, m)
         }
         None => stripped,

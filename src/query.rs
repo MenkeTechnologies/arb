@@ -898,7 +898,10 @@ pub fn eval_reporting(
             QueryOp::Csv => cur = to_json_records(&cur, ','),
             QueryOp::Tsv => cur = to_json_records(&cur, '\t'),
             QueryOp::Yaml => {
-                let docs = crate::yaml::documents(&cur.join("\n"));
+                // Each line ends, the last one included: a `|+` block keeps it.
+                let mut src = cur.join("\n");
+                src.push('\n');
+                let docs = crate::yaml::documents(&src);
                 cur = docs.iter().map(crate::jqlang::render).collect();
                 nodes = Some(docs);
             }
@@ -2094,7 +2097,7 @@ fn jq_array_json(elems: &[String]) -> String {
 /// makes the printed output byte-identical to the rendered text: the printer
 /// writes one `\n` per line.
 fn emit_stream(docs: &[crate::jqlang::JqVal], fmt: OutFmt, indent: usize) -> Vec<String> {
-    let opts = crate::ynode::Emit { indent };
+    let opts = crate::ynode::Emit::with_indent(indent);
     let text = match fmt {
         OutFmt::Yaml => crate::ynode::emit_docs(docs, opts),
         OutFmt::Json => docs

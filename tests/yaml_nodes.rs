@@ -334,9 +334,8 @@ fn the_reader_records_what_yq_reports() {
     let name = at(&["name"]);
     let nm = name.meta().expect("`.name` metadata");
     assert_eq!(&*nm.line, "trailing");
-    // 1-based, counted from the stream's first CONTENT line — the leading
-    // comment block is not counted, which is what `yq '.name | line'` reports.
-    assert_eq!(nm.line_no, 1);
+    // 1-based, the leading comment block counted: `yq v4.55.1 '.name | line'`.
+    assert_eq!(nm.line_no, 2);
     assert_eq!(nm.col_no, 7);
     assert_eq!(
         nm.key.as_deref().map(jqlang::render_raw).as_deref(),
@@ -348,7 +347,7 @@ fn the_reader_records_what_yq_reports() {
     let base = at(&["base"]);
     let bm = base.meta().expect("`.base` metadata");
     assert_eq!(&*bm.anchor, "anc");
-    assert_eq!(bm.line_no, 2);
+    assert_eq!(bm.line_no, 3);
     assert_eq!(bm.col_no, 7);
     assert_eq!(ynode::kind_of(&base), "map");
 

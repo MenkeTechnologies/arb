@@ -114,7 +114,7 @@ pub fn documents_from(src: &str, file: &str, idx: u32) -> Vec<JqVal> {
         file_index: idx,
         last_line: 0,
         pending_head: None,
-        line_base: 0,
+        flow_line: None,
     }
     .run()
 }
@@ -154,8 +154,16 @@ impl CommentMap {
         // `"pass#word"`, or a comment-looking line inside a `|` block.
         let mut masked: Vec<(usize, usize)> = evs
             .iter()
-            .filter(|(e, _)| matches!(e, Event::Scalar(..)))
-            .map(|(_, sp)| (bytes.at(sp.start.index()), bytes.at(sp.end.index())))
+            .filter_map(|(e, sp)| {
+                let Event::Scalar(_, style, ..) = e else {
+                    return None;
+                };
+                let start = bytes.at(sp.start.index());
+                Some((
+                    start,
+                    scalar_end(src, *style, start, bytes.at(sp.end.index())),
+                ))
+            })
             .filter(|(a, b)| b > a)
             .collect();
         masked.sort_unstable();
@@ -346,23 +354,16 @@ struct Composer<'a, 'input> {
     /// of the mapping about to be composed — a `- # note` on the marker line.
     /// `mapping` takes it for its first key and clears it.
     pending_head: Option<String>,
-    /// Physical line of the stream's first CONTENT line, minus one. `yq` counts
-    /// lines from there rather than from the top of the file, so a document
-    /// behind a leading comment block reports its first entry as line 1.
-    line_base: u32,
+    /// The line the outermost open flow collection closes on. Its trailing
+    /// comment is the collection's (`a: [1] # note`), so nothing inside may take
+    /// it first.
+    flow_line: Option<usize>,
 }
 
 impl Composer<'_, '_> {
     fn run(mut self) -> Vec<JqVal> {
         let mut docs = Vec::new();
-        // Rebase the line numbering on the first event that has a position.
-        if let Some((_, sp)) = self
-            .evs
-            .iter()
-            .find(|(e, _)| !matches!(e, Event::StreamStart))
-        {
-            self.line_base = sp.start.line().saturating_sub(1) as u32;
-        }
+
         while let Some((ev, _)) = self.evs.get(self.i) {
             match ev {
                 Event::StreamEnd => break,
@@ -459,12 +460,45 @@ impl Composer<'_, '_> {
         self.src.get(a..b).unwrap_or("")
     }
 
-    /// The 1-based line `yq` reports for a span, rebased past the leading
-    /// comment block.
-    fn line_of(&self, sp: &Span) -> u32 {
-        (sp.start.line() as u32)
-            .saturating_sub(self.line_base)
-            .max(1)
+    /// Claim the comment trailing `line` for a node that ends there, unless the
+    /// line also closes the flow collection the node sits in.
+    fn trailing_comment(&mut self, line: usize) -> Rc<str> {
+        if self.flow_line == Some(line) {
+            return crate::ynode::empty_str();
+        }
+        Rc::from(self.comments.take_line(line).as_str())
+    }
+
+    /// Enter a flow collection whose start event was just read. Answers the line
+    /// it closes on when it is the OUTERMOST one, which owns the comment there.
+    fn open_flow(&mut self) -> Option<usize> {
+        if self.flow_line.is_some() {
+            return None;
+        }
+        let mut depth = 1usize;
+        for (ev, sp) in &self.evs[self.i..] {
+            match ev {
+                Event::SequenceStart(..) | Event::MappingStart(..) => depth += 1,
+                Event::SequenceEnd | Event::MappingEnd => depth -= 1,
+                _ => {}
+            }
+            if depth == 0 {
+                self.flow_line = Some(sp.start.line());
+                break;
+            }
+        }
+        self.flow_line
+    }
+
+    /// Leave the collection [`Composer::open_flow`] entered, taking the comment
+    /// after its closing bracket.
+    fn close_flow(&mut self, opened: Option<usize>, as_key: bool, meta: &mut NodeMeta) {
+        let Some(line) = opened else { return };
+        self.flow_line = None;
+        self.last_line = self.last_line.max(line);
+        if !as_key {
+            meta.line = self.trailing_comment(line);
+        }
     }
 
     /// Compose the node starting at the cursor, leaving the cursor just past it.
@@ -482,7 +516,7 @@ impl Composer<'_, '_> {
         let (ev, sp) = (ev.clone(), *sp);
         self.i += 1;
         let mut meta = NodeMeta {
-            line_no: self.line_of(&sp),
+            line_no: sp.start.line() as u32,
             col_no: sp.start.col() as u32 + 1,
             path: Rc::new(path.to_vec()),
             key,
@@ -506,17 +540,25 @@ impl Composer<'_, '_> {
                 // A block scalar's POSITION is its `|`/`>` indicator, which is on
                 // the line above the content the span starts at; so is the
                 // trailing comment that can follow the indicator.
+                let end_line =
+                    if matches!(style, ScalarStyle::SingleQuoted | ScalarStyle::DoubleQuoted) {
+                        let start = self.bytes.at(sp.start.index());
+                        let end = scalar_end(self.src, style, start, self.bytes.at(sp.end.index()));
+                        self.lines.at(end).0
+                    } else {
+                        sp.end.line()
+                    };
                 let line = if style == ScalarStyle::Literal || style == ScalarStyle::Folded {
                     let l = sp.start.line().saturating_sub(1);
-                    meta.line_no = (l as u32).saturating_sub(self.line_base).max(1);
+                    meta.line_no = l.max(1) as u32;
                     meta.col_no = self.indicator_col(l);
                     l
                 } else {
-                    sp.start.line()
+                    end_line
                 };
-                self.last_line = self.last_line.max(sp.end.line());
+                self.last_line = self.last_line.max(end_line);
                 if !as_key {
-                    meta.line = Rc::from(self.comments.take_line(line).as_str());
+                    meta.line = self.trailing_comment(line);
                 }
                 // A plain scalar whose SOURCE text is not what the writer would
                 // produce keeps that text, so `0x10` and `007` come back as they
@@ -539,13 +581,14 @@ impl Composer<'_, '_> {
                 meta.alias = Rc::from(self.span_text(&sp).trim_start_matches('*'));
                 self.last_line = self.last_line.max(sp.end.line());
                 if !as_key {
-                    meta.line = Rc::from(self.comments.take_line(sp.start.line()).as_str());
+                    meta.line = self.trailing_comment(sp.start.line());
                 }
                 JqVal::wrap(v.bare().clone(), meta)
             }
             Event::SequenceStart(aid, tag) => {
                 let flow = self.src.as_bytes().get(self.bytes.at(sp.start.index())) == Some(&b'[');
                 meta.style = if flow { Style::Flow } else { Style::Block };
+                let opened = if flow { self.open_flow() } else { None };
                 meta.tag = tag_name(tag.as_ref().map(|t| t.as_ref()));
                 meta.anchor = self.anchor_of(aid, self.bytes.at(sp.start.index()));
                 let mut items = Vec::new();
@@ -586,6 +629,7 @@ impl Composer<'_, '_> {
                     });
                 }
                 self.i += 1; // SequenceEnd
+                self.close_flow(opened, as_key, &mut meta);
                 let v = JqVal::arr(items);
                 self.anchor_pos(aid, self.bytes.at(sp.start.index()), &mut meta);
                 self.anchor(aid, &v);
@@ -594,9 +638,11 @@ impl Composer<'_, '_> {
             Event::MappingStart(aid, tag) => {
                 let flow = self.src.as_bytes().get(self.bytes.at(sp.start.index())) == Some(&b'{');
                 meta.style = if flow { Style::Flow } else { Style::Block };
+                let opened = if flow { self.open_flow() } else { None };
                 meta.tag = tag_name(tag.as_ref().map(|t| t.as_ref()));
                 meta.anchor = self.anchor_of(aid, self.bytes.at(sp.start.index()));
                 let (v, written) = self.mapping(path);
+                self.close_flow(opened, as_key, &mut meta);
                 meta.written = written;
                 self.anchor_pos(aid, self.bytes.at(sp.start.index()), &mut meta);
                 self.anchor(aid, &v);
@@ -666,6 +712,22 @@ impl Composer<'_, '_> {
                 // YAML allows a non-string key (`1: x`); a JSON object requires a
                 // string, and its scalar text is what `yq -o=json` emits.
                 other => Rc::from(crate::jqlang::render_raw(other).as_str()),
+            };
+            // A comment beside a key whose value opens on a LATER line
+            // (`a: # note`) belongs to the key.
+            let opens_below = self.evs.get(self.i).is_some_and(|(e, sp)| {
+                matches!(e, Event::SequenceStart(..) | Event::MappingStart(..))
+                    && sp.start.line() > kline
+            });
+            let note = if opens_below {
+                self.trailing_comment(kline)
+            } else {
+                crate::ynode::empty_str()
+            };
+            let k = if note.is_empty() {
+                k
+            } else {
+                k.with_meta(|m| m.line = note)
             };
             let mut p = path.to_vec();
             p.push(JqVal::Str(key.clone()));
@@ -773,7 +835,7 @@ impl Composer<'_, '_> {
         let (_, off) = self.anchor_name(at);
         let Some(off) = off else { return };
         let (line, col) = self.lines.at(off);
-        meta.line_no = (line as u32).saturating_sub(self.line_base).max(1);
+        meta.line_no = line as u32;
         meta.col_no = col as u32 + 1;
     }
 
@@ -868,6 +930,31 @@ fn tag_name(tag: Option<&saphyr_parser::Tag>) -> Rc<str> {
     }
 }
 
+/// The byte just past a scalar. saphyr ends a QUOTED scalar's span at the next
+/// token, past the spaces and the comment after the closing quote, so for those
+/// the quote itself is found; any other style ends at `span_end`.
+fn scalar_end(src: &str, style: ScalarStyle, start: usize, span_end: usize) -> usize {
+    let quote = match style {
+        ScalarStyle::SingleQuoted => b'\'',
+        ScalarStyle::DoubleQuoted => b'"',
+        _ => return span_end,
+    };
+    let b = src.as_bytes();
+    if b.get(start) != Some(&quote) {
+        return span_end;
+    }
+    let mut i = start + 1;
+    while i < b.len() {
+        match b[i] {
+            b'\\' if quote == b'"' => i += 2,
+            c if c == quote && quote == b'\'' && b.get(i + 1) == Some(&quote) => i += 2,
+            c if c == quote => return i + 1,
+            _ => i += 1,
+        }
+    }
+    span_end
+}
+
 fn scalar_style(style: ScalarStyle) -> Style {
     match style {
         ScalarStyle::Plain => Style::Plain,
@@ -909,7 +996,7 @@ fn scalar(text: &str, style: ScalarStyle, tag: Option<&saphyr_parser::Tag>) -> J
 
 /// Resolve a PLAIN scalar by its text, in YAML's own precedence: null, then
 /// bool, then int, then float, then string.
-fn plain(text: &str) -> JqVal {
+pub(crate) fn plain(text: &str) -> JqVal {
     if text.is_empty() || matches!(text, "null" | "Null" | "NULL" | "~") {
         return JqVal::Null;
     }
@@ -981,16 +1068,17 @@ fn parse_int(text: &str) -> Option<JqVal> {
 /// as the JSON reader holds a JSON `1.50`, so both print `1.50`.
 ///
 /// `.inf`/`.nan` have no JSON spelling; they take arb's jq value model, where an
-/// infinity clamps to ±DBL_MAX and a NaN renders as `null` (`fmt_num`, measured
-/// against jq 1.8.2). `yq` refuses them instead.
+/// infinity clamps to ±DBL_MAX, read as the literal jq prints for it, and a NaN
+/// renders as `null` (measured against jq 1.8.2). `yq` refuses them instead.
 fn parse_float(text: &str) -> Option<JqVal> {
+    let largest = |n| crate::jqlang::num_from_literal(n, &crate::jqlang::fmt_num(n));
     let body = text.strip_prefix('+').unwrap_or(text);
     if body.starts_with(['+', '-']) && !body.starts_with('-') {
         return None;
     }
     match body {
-        ".inf" | ".Inf" | ".INF" => return Some(JqVal::num(f64::INFINITY)),
-        "-.inf" | "-.Inf" | "-.INF" => return Some(JqVal::num(f64::NEG_INFINITY)),
+        ".inf" | ".Inf" | ".INF" => return Some(largest(f64::MAX)),
+        "-.inf" | "-.Inf" | "-.INF" => return Some(largest(f64::MIN)),
         ".nan" | ".NaN" | ".NAN" => return Some(JqVal::num(f64::NAN)),
         _ => {}
     }

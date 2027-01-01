@@ -1987,7 +1987,13 @@ fn pipeline_from_body(
                 let mut parts = vec![c.name.clone()];
                 parts.extend(c.args.iter().filter_map(Arg::as_str).map(str::to_string));
                 let src = parts.join(" ");
+                // A YAML document's comments, anchors and styles live on its
+                // nodes, which only the jq engine carries.
+                let yaml = json_values && ops.iter().any(|o| matches!(o, QueryOp::Yaml));
                 match crate::jq::translate(&src) {
+                    Ok(_) if yaml && crate::query::jq_program(&src).is_ok() => {
+                        ops.push(QueryOp::JqProgram(src))
+                    }
                     Ok(jq_ops) => ops.extend(jq_ops),
                     // Outside the translatable subset. That used to be the end of
                     // it — SPEC §8 listed ~120 constructs as hard errors purely
