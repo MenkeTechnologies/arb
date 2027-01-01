@@ -125,3 +125,36 @@ fn stderr_writes_a_string_raw() {
         0,
     );
 }
+
+/// A program over JSON that does not compile reports jq's reason. It was called
+/// an unknown verb by its whole text, or handed to XPath, which answered
+/// `count(1)` over JSON with an XPath error.
+#[test]
+fn a_compile_error_over_json_is_the_jq_one() {
+    for (filter, reason) in [
+        ("foo(1)", "foo/1 is not defined"),
+        ("not(1)", "not/1 is not defined"),
+        ("foo | bar", "foo/0 is not defined"),
+        ("if 1 then", "unexpected end of program"),
+    ] {
+        check(filter, "1\n", "", &format!("arb: jq: {reason}\n"), 1);
+    }
+    // A plain word is likelier a mistyped arb verb.
+    check("bogus", "1\n", "", "arb: source: unknown verb `bogus`\n", 1);
+}
+
+#[test]
+fn an_unmatched_closing_brace_is_refused() {
+    check(". }", "1\n", "", "arb: unexpected `}`\n", 1);
+}
+
+#[test]
+fn halt_error_names_the_value_it_refuses() {
+    check(
+        r#""a" | halt_error("x")"#,
+        "1\n",
+        "",
+        "arb: jq: string (\"a\") halt_error/1: number required\n",
+        5,
+    );
+}

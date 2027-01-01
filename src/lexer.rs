@@ -302,6 +302,20 @@ pub fn lex_opts(
                 }
                 at_cmd_start = false;
             }
+            // Every block's braces are consumed with it, so this one closes
+            // nothing. A `#` earlier on the line may be a jq comment whose text
+            // holds the brace (`{ in.json; .a # } }`), so that line is let be.
+            '}' if !cs[..i]
+                .iter()
+                .rev()
+                .take_while(|c| **c != '\n')
+                .any(|c| *c == '#') =>
+            {
+                return Err(SpecError {
+                    msg: "unexpected `}`".into(),
+                    span: Some((i, i + 1)),
+                })
+            }
             _ => {
                 let start = i;
                 while i < n && !matches!(cs[i], ' ' | '\t' | '\r' | '\n' | ';' | '{' | '"') {

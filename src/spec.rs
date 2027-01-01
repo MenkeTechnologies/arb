@@ -1914,6 +1914,34 @@ fn block_text(cmds: &[Command]) -> String {
         .join(" ")
 }
 
+/// A jq compile error, anchored `jq: ` exactly once.
+fn jq_error(e: &str) -> String {
+    format!("jq: {}", e.trim_start_matches("jq: "))
+}
+
+/// Could this command have been meant as an arb verb? It opens with a plain word
+/// that is neither a jq keyword nor the name of a jq/yq function, and a jq
+/// operator does not follow. For those, `unknown verb` points at the likelier
+/// mistake; anything else gets the jq compiler's reason.
+fn reads_as_verb(name: &str, src: &str) -> bool {
+    const KEYWORDS: &[&str] = &[
+        "if", "then", "elif", "else", "end", "as", "def", "reduce", "foreach", "try", "catch",
+        "label", "break", "import", "include", "and", "or", "not", "__loc__",
+    ];
+    let word = name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+        && name
+            .chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '.'));
+    let rest = src.strip_prefix(name).unwrap_or_default().trim_start();
+    word && !KEYWORDS.contains(&name)
+        && !rest.starts_with(['|', ',', '+', '*', '%', '=', '<', '>', '!', '?', '(', '['])
+        && !(rest.is_empty() && crate::jqlang::defines_name(name))
+}
+
+fn unknown_verb(name: &str) -> crate::err::SpecError {
+    format!("source: unknown verb `{name}`").into()
+}
+
 /// Compile a `source { … }` body into a query pipeline. Must start with `in`.
 fn pipeline_from_body(
     cmds: &[Command],
@@ -1965,10 +1993,10 @@ fn pipeline_from_body(
                     // it — SPEC §8 listed ~120 constructs as hard errors purely
                     // because a `Vec<QueryOp>` cannot express them. It compiles as
                     // a real jq program instead, and only a program that is not
-                    // valid jq EITHER keeps the original refusal.
-                    Err(sub_err) => match crate::query::jq_program(&src) {
+                    // valid jq EITHER is refused, with the jq compiler's reason.
+                    Err(_) => match crate::query::jq_program(&src) {
                         Ok(_) => ops.push(QueryOp::JqProgram(src)),
-                        Err(_) => return Err(sub_err.into()),
+                        Err(e) => return Err(jq_error(&e).into()),
                     },
                 }
                 return Ok(());
@@ -2581,8 +2609,15 @@ fn pipeline_from_body(
                         // literal the same way but has no escapes, so the
                         // fallback below read `"\(1;2)"` — a jq syntax error —
                         // as the literal text `\(1;2)` and printed it.
-                        Err(e) if src.starts_with('"') => {
-                            return Err(format!("jq: {}", e.trim_start_matches("jq: ")).into())
+                        //
+                        // Nor does a stream of JSON values hold anything an XPath
+                        // could select: `not(1)` or `count(1)` there is a jq
+                        // program naming a function jq does not define.
+                        Err(e)
+                            if src.starts_with('"')
+                                || (json_values && !reads_as_verb(other, &src)) =>
+                        {
+                            return Err(jq_error(&e).into())
                         }
                         // Not a native verb and not a jq program: try XPath, but
                         // only HERE, as the LAST resort.
@@ -2600,13 +2635,10 @@ fn pipeline_from_body(
                         //
                         // Measured on this corpus: of the 27 core functions,
                         // `contains` is the only spelling jq claims.
+                        Err(_) if json_values => return Err(unknown_verb(other)),
                         Err(_) => match crate::xpath::translate(&src) {
                             Ok(xops) => ops.extend(xops),
-                            // Report arb's own diagnostic, not a parse error from
-                            // either guest language: a typo'd arb verb is far
-                            // likelier, and "unknown verb" points at the real
-                            // mistake.
-                            Err(_) => return Err(format!("source: unknown verb `{other}`").into()),
+                            Err(_) => return Err(unknown_verb(other)),
                         },
                     }
                 }
